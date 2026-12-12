@@ -157,79 +157,58 @@ def get_current_slot(date, now):
     return 0
 
 
+def format_duration(minutes):
+    hours, minutes = divmod(minutes, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} год")
+    if minutes:
+        parts.append(f"{minutes} хв")
+    return " ".join(parts) or "0 хв"
+
+
 def create_message(date, slots, updated, changed, now=None):
     if now is None:
         now = datetime.now(KYIV)
 
-    title = (
-        "Оновлений графік відключень"
-        if changed else
-        "Графік відключень"
-    )
-
-    date_label = (
-        f"{date.day} {MONTHS[date.month - 1]} "
-        f"{date.year} р. ({WEEKDAYS[date.weekday()]})"
-    )
-
-    lines = [
-        title,
-        f"📅 {date_label}",
-        "Черга: 3.1",
-        ""
-    ]
-
-    is_today = date == now.date()
+    title = "Оновлений графік відключень" if changed else "Графік відключень"
+    lines = [title, f"📅 {date:%d.%m.%y}", ""]
     current_minutes = now.hour * 60 + now.minute
+    day_offset = (date - now.date()).days * 1440
     intervals = []
-
+    countdown = None
     start = 0
 
     for i in range(1, len(slots) + 1):
         if i == len(slots) or slots[i] != slots[start]:
-
             if slots[start]:
-                start_minutes = start * 30
-                end_minutes = i * 30
-
-                if not is_today or end_minutes > current_minutes:
-                    start_time = format_time(start_minutes)
-                    end_time = format_time(end_minutes)
-
-                    interval = f"🔴 {start_time}–{end_time}"
-
-                    if (
-                        is_today
-                        and start_minutes <= current_minutes < end_minutes
-                    ):
+                start_minutes, end_minutes = start * 30, i * 30
+                until_start = day_offset + start_minutes - current_minutes
+                until_end = day_offset + end_minutes - current_minutes
+                if until_end > 0:
+                    interval = f"🔴 {format_time(start_minutes)}–{format_time(end_minutes)}"
+                    if until_start <= 0:
                         interval += " (триває за графіком)"
-
+                        if countdown is None:
+                            countdown = f"⏱ До увімкнення за графіком: {format_duration(until_end)}"
+                    elif countdown is None:
+                        countdown = f"⏱ До відключення: {format_duration(until_start)}"
                     intervals.append(interval)
-
             start = i
 
     if intervals:
         lines.extend(intervals)
-
-    elif is_today and any(slots):
-        lines.append(
-            "🟢 До кінця доби відключення не заплановані."
-        )
-
+    elif date == now.date() and any(slots):
+        lines.append("🟢 До кінця доби відключення не заплановані.")
     else:
-        lines.append(
-            "🟢 Погодинні відключення не заплановані."
-        )
+        lines.append("🟢 Погодинні відключення не заплановані.")
 
-    lines.append("")
-
+    if countdown:
+        lines.extend(["", countdown + " (на момент публікації)"])
     if any(slots):
-        lines.append(
-            f"⏳ Загалом за добу: {sum(slots) / 2:g} год"
-        )
-
-    lines.append(f"🕒 Останнє оновлення: {updated}")
-
+        total = f"{sum(slots) / 2:g}".replace(".", ",")
+        lines.extend(["", f"⏳ Без світла за добу: {total} год"])
+    lines.extend(["", f"🕒 Останнє оновлення: {updated}"])
     return "\n".join(lines)
 
 
