@@ -327,7 +327,13 @@ def main():
     api_key = os.environ.get("LAPKA_API_KEY")
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
 
-    dry_run = "--dry-run" in __import__("sys").argv
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both"), default="normal")
+    args = parser.parse_args()
+    dry_run = args.dry_run
+    print("Режим запуску:", args.mode)
     state = load_state()
     errors = []
     queue, operator = {}, {}
@@ -424,6 +430,9 @@ def main():
     received = 0
 
     for day, offset in [("today", 0), ("tomorrow", 1)]:
+        if args.mode not in ("normal", "both", day):
+            continue
+        force = args.mode != "normal"
         print(f"\nПеревірка: {day}")
 
         date = today + timedelta(days=offset)
@@ -436,6 +445,7 @@ def main():
         chosen, reason = select_schedule(official.get(key), cache.get(key), lapka, updated, healthy)
         print("Вибір:", reason)
         if chosen is None:
+            print("Графік відсутній; публікація пропущена")
             continue
         if chosen["source"] == "official" and cache.get(key) != chosen:
             cache[key] = chosen
@@ -452,12 +462,16 @@ def main():
             try:
                 previous_slots = history.get(key)
 
-                if previous_slots == slots:
+                if force:
+                    print("Примусова публікація")
+
+                if not force and previous_slots == slots:
                     print("Графік не змінився")
                     continue
 
                 if (
-                    date == today
+                    not force
+                    and date == today
                     and isinstance(previous_slots, list)
                     and len(previous_slots) == 48
                 ):
@@ -479,7 +493,7 @@ def main():
                     date,
                     slots,
                     display_updated,
-                    changed=key in history,
+                    changed=key in history and previous_slots != slots,
                     now=now
                 )
 
@@ -491,12 +505,13 @@ def main():
                 errors.append(f"{name}: {error}")
 
 
-    print(f"\nОтримано графіків: {received}/2")
+    expected = 1 if args.mode in ("today", "tomorrow") else 2
+    print(f"\nОтримано графіків: {received}/{expected}")
 
     for error in errors:
         print("ПОМИЛКА:", error)
 
-    if received == 0 or errors:
+    if (received == 0 and args.mode == "normal") or errors:
         raise SystemExit(1)
 
 

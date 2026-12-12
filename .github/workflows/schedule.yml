@@ -1,42 +1,45 @@
 name: Electricity Schedule Bot
-
 on:
   workflow_dispatch:
-
+    inputs:
+      mode:
+        description: 'Режим запуску'
+        type: choice
+        required: false
+        default: normal
+        options:
+          - normal
+          - today
+          - tomorrow
+          - both
 permissions:
   contents: write
-
 concurrency:
   group: electricity-schedule
   cancel-in-progress: false
-
 jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
         with:
           ref: main
-
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-
       - name: Install dependencies
         run: pip install -r requirements.txt
-
       - name: Check electricity schedules
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
           VIBER_CHANNEL_TOKEN: ${{ secrets.VIBER_CHANNEL_TOKEN }}
           VIBER_SENDER_ID: ${{ secrets.VIBER_SENDER_ID }}
-        run: python bot.py
-
+          RUN_MODE: ${{ inputs.mode || 'normal' }}
+        run: python bot.py --mode "$RUN_MODE"
       - name: Save publication history
         if: always()
         run: |
