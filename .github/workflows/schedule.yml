@@ -12,6 +12,9 @@ on:
           - today
           - tomorrow
           - both
+          - test-today
+          - test-tomorrow
+          - test-both
 permissions:
   contents: write
 concurrency:
@@ -38,10 +41,11 @@ jobs:
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
           VIBER_CHANNEL_TOKEN: ${{ secrets.VIBER_CHANNEL_TOKEN }}
           VIBER_SENDER_ID: ${{ secrets.VIBER_SENDER_ID }}
+          TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
         run: python bot.py --mode "$RUN_MODE"
       - name: Save publication history
-        if: always()
+        if: ${{ always() && !startsWith(inputs.mode, 'test-') }}
         run: |
           if [ -f state.json ]; then
             git config user.name "github-actions[bot]"

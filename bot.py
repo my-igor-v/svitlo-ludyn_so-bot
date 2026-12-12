@@ -213,12 +213,12 @@ def create_message(date, slots, updated, changed, now=None):
     return "\n".join(lines)
 
 
-def send_telegram(message, token):
+def send_telegram(message, token, chat_id=CHANNEL):
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={
-                "chat_id": CHANNEL,
+                "chat_id": chat_id,
                 "text": message
             },
             timeout=30
@@ -331,10 +331,15 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both"), default="normal")
+    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both"), default="normal")
     args = parser.parse_args()
     dry_run = args.dry_run
     print("Режим запуску:", args.mode)
+    test_mode = args.mode.startswith("test-")
+    mode = args.mode.removeprefix("test-")
+    test_chat = os.environ.get("TELEGRAM_TEST_CHAT_ID", "").strip()
+    if test_mode and (not token or not test_chat.isascii() or not test_chat.isdecimal() or int(test_chat) <= 0):
+        raise SystemExit("Тест: потрібні токен і додатний числовий TELEGRAM_TEST_CHAT_ID")
     state = load_state()
     errors = []
     queue, operator = {}, {}
@@ -399,41 +404,47 @@ def main():
     else:
         print("Монітор: перевірка статусу недоступна; захист графіків активний")
 
-    viber_token = os.environ.get("VIBER_CHANNEL_TOKEN")
-    viber_id = os.environ.get("VIBER_SENDER_ID")
-    channels = []
-    if token:
-        channels.append(("Telegram", state, lambda message: send_telegram(message, token)))
-    if viber_token and viber_id:
-        channels.append(("Viber", state.setdefault("_viber", {}),
-                         lambda message: send_viber(message, viber_token, viber_id)))
-    elif viber_token or viber_id or os.environ.get("GITHUB_ACTIONS") == "true":
-        errors.append("Viber: неповні налаштування")
-    if not token and os.environ.get("GITHUB_ACTIONS") == "true":
-        errors.append("Telegram: відсутній токен")
-    if not channels:
-        channels.append(("Тест", state, None))
+    if test_mode:
+        channels = [("Особистий Telegram", state, None if dry_run else
+                     lambda message: send_telegram(message, token, test_chat))]
+        def persist():
+            pass
+    else:
+        viber_token = os.environ.get("VIBER_CHANNEL_TOKEN")
+        viber_id = os.environ.get("VIBER_SENDER_ID")
+        channels = []
+        if token:
+            channels.append(("Telegram", state, lambda message: send_telegram(message, token)))
+        if viber_token and viber_id:
+            channels.append(("Viber", state.setdefault("_viber", {}),
+                             lambda message: send_viber(message, viber_token, viber_id)))
+        elif viber_token or viber_id or os.environ.get("GITHUB_ACTIONS") == "true":
+            errors.append("Viber: неповні налаштування")
+        if not token and os.environ.get("GITHUB_ACTIONS") == "true":
+            errors.append("Telegram: відсутній токен")
+        if not channels:
+            channels.append(("Тест", state, None))
 
-    if dry_run:
-        channels = [(name, history, None) for name, history, sender in channels]
+        if dry_run:
+            channels = [(name, history, None) for name, history, sender in channels]
 
-    def persist():
-        if not dry_run:
-            save_state(state)
+        def persist():
+            if not dry_run:
+                save_state(state)
 
-    for name, history, sender in channels:
-        print(f"\nАварійний режим: {name}")
-        try:
-            check_emergency(operator, history, sender, persist)
-        except RuntimeError as error:
-            errors.append(f"{name}: {error}")
+        for name, history, sender in channels:
+            print(f"\nАварійний режим: {name}")
+            try:
+                check_emergency(operator, history, sender, persist)
+            except RuntimeError as error:
+                errors.append(f"{name}: {error}")
 
     received = 0
 
     for day, offset in [("today", 0), ("tomorrow", 1)]:
-        if args.mode not in ("normal", "both", day):
+        if mode not in ("normal", "both", day):
             continue
-        force = args.mode != "normal"
+        force = mode != "normal"
         print(f"\nПеревірка: {day}")
 
         date = today + timedelta(days=offset)
@@ -506,13 +517,13 @@ def main():
                 errors.append(f"{name}: {error}")
 
 
-    expected = 1 if args.mode in ("today", "tomorrow") else 2
+    expected = 1 if mode in ("today", "tomorrow") else 2
     print(f"\nОтримано графіків: {received}/{expected}")
 
     for error in errors:
         print("ПОМИЛКА:", error)
 
-    if (received == 0 and args.mode == "normal") or errors:
+    if (received == 0 and mode == "normal") or (test_mode and received != expected) or errors:
         raise SystemExit(1)
 
 
