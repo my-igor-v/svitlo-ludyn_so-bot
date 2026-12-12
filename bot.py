@@ -171,8 +171,8 @@ def create_message(date, slots, updated, changed, now=None):
     if now is None:
         now = datetime.now(KYIV)
 
-    title = "Оновлений графік відключень" if changed else "Графік відключень"
-    lines = [title, f"📅 {date:%d.%m.%y}", ""]
+    title = "Оновлений графік" if changed else "Графік"
+    lines = [f"📅 {title} на {date:%d.%m.%y}"]
     current_minutes = now.hour * 60 + now.minute
     day_offset = (date - now.date()).days * 1440
     intervals = []
@@ -203,12 +203,13 @@ def create_message(date, slots, updated, changed, now=None):
     else:
         lines.append("🟢 Погодинні відключення не заплановані.")
 
+    lines.append("")
     if countdown:
-        lines.extend(["", countdown + " (на момент публікації)"])
+        lines.append(countdown)
     if any(slots):
         total = f"{sum(slots) / 2:g}".replace(".", ",")
-        lines.extend(["", f"⏳ Без світла за добу: {total} год"])
-    lines.extend(["", f"🕒 Останнє оновлення: {updated}"])
+        lines.append(f"⏳ Без світла за добу: {total} год")
+    lines.append(f"🕒 Останнє оновлення: {updated}")
     return "\n".join(lines)
 
 
