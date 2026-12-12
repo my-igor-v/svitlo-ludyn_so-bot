@@ -172,7 +172,7 @@ def create_message(date, slots, updated, changed, now=None):
         now = datetime.now(KYIV)
 
     title = "Оновлений графік" if changed else "Графік"
-    lines = [f"📅 {title} на {date:%d.%m.%y}"]
+    lines = [f"📅 {title} на {date:%d.%m.%y}", ""]
     current_minutes = now.hour * 60 + now.minute
     day_offset = (date - now.date()).days * 1440
     intervals = []
