@@ -213,32 +213,65 @@ def create_message(date, slots, updated, changed, now=None):
     return "\n".join(lines)
 
 
-def create_schedule_image(slots):
+def create_schedule_image(slots, info=()):
     from io import BytesIO
     from PIL import Image, ImageDraw, ImageFont
 
     if len(slots) != 48 or any(v not in (0, 1) for v in slots):
         raise RuntimeError("Некоректні інтервали для зображення")
 
-    image = Image.new("RGB", (1200, 300), "#172532")
+    image = Image.new("RGB", (1200, 400), "#172532")
     draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default(size=25)
+    font = ImageFont.load_default(size=28)
     colors = ("#008c55", "#ef4148")
     for hour in range(24):
-        x = 170 + round(hour * 860 / 24)
-        cell = Image.new("RGB", (31, 69), colors[slots[2 * hour]])
-        ImageDraw.Draw(cell).rectangle((15, 0, 30, 68), fill=colors[slots[2 * hour + 1]])
+        x = 100 + round(hour * 1000 / 24)
+        cell = Image.new("RGB", (36, 69), colors[slots[2 * hour]])
+        ImageDraw.Draw(cell).rectangle((18, 0, 35, 68), fill=colors[slots[2 * hour + 1]])
         mask = Image.new("L", cell.size, 0)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, 30, 68), radius=8, fill=255)
-        image.paste(cell, (x, 94), mask)
-        draw.text((x + 15, 183), f"{hour:02d}", font=font, fill="#e1e7ed", anchor="mm")
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, 35, 68), radius=8, fill=255)
+        image.paste(cell, (x, 62), mask)
+        draw.text((x + 18, 151), f"{hour:02d}", font=font, fill="#e1e7ed", anchor="mm")
+    try:
+        regular = ImageFont.truetype("DejaVuSans.ttf", 34)
+        bold = ImageFont.truetype("DejaVuSans-Bold.ttf", 34)
+    except OSError:
+        regular = ImageFont.truetype("arial.ttf", 34)
+        bold = ImageFont.truetype("arialbd.ttf", 34)
+    for index, (kind, label, value) in enumerate(info):
+        y = 220 + index * 62
+        x = 106
+        color = "#65d6a0" if kind == "restore" else "#f35b62"
+        if kind == "total":
+            draw.line([(x+22,y-20),(x+4,y+3),(x+17,y+3),(x+12,y+20),(x+36,y-5),(x+23,y-5),(x+22,y-20)], fill=color, width=3, joint="curve")
+            draw.line((x+2,y-20,x+38,y+20), fill="#172532", width=8)
+            draw.line((x+2,y-20,x+38,y+20), fill=color, width=3)
+        else:
+            draw.ellipse((x+3,y-16,x+35,y+16), outline=color, width=4)
+            draw.line((x+19,y-16,x+19,y-24), fill=color, width=4)
+            draw.line((x+12,y-24,x+26,y-24), fill=color, width=4)
+            draw.line((x+19,y-9,x+19,y+1,x+26,y+5), fill=color, width=3)
+        tx = 158
+        draw.text((tx,y), label, font=regular, fill="#e1e7ed", anchor="lm")
+        tx += draw.textlength(label, font=regular)
+        draw.text((tx,y), value, font=bold, fill="#e1e7ed", anchor="lm")
     output = BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()
 
 
 def send_telegram_photo(message, token, chat_id, slots):
-    photo = create_schedule_image(slots)
+    info = []
+    caption_lines = []
+    for line in message.splitlines():
+        if line.startswith(("⏱", "⏳")):
+            label, value = line[1:].lstrip("\ufe0f ").split(": ", 1)
+            kind = "total" if line.startswith("⏳") else ("restore" if "увімкнення" in label else "off")
+            info.append((kind, label + ": ", value))
+        else:
+            caption_lines.append(line)
+    photo = create_schedule_image(slots, info)
+    message = "\n".join(caption_lines)
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendPhoto",
