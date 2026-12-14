@@ -3,6 +3,7 @@ import requests
 import os
 import json
 from time import perf_counter
+from math import ceil
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -12,6 +13,8 @@ API_URL = "https://api.lapka.help/v1/regions/lutsk/queues/3.1"
 CHANNEL = -1005797244247
 STATE_FILE = Path("state.json")
 KYIV = ZoneInfo("Europe/Kyiv")
+REMINDER_MINUTES = 15
+RECENT_PUBLICATION_MINUTES = 30
 
 MONTHS = [
     "січня", "лютого", "березня",
@@ -210,7 +213,7 @@ def create_message(date, slots, updated, changed, now=None):
     if any(slots):
         total = f"{sum(slots) / 2:g}".replace(".", ",")
         lines.append(f"⏳ Без світла за добу: {total} год")
-    lines.append(f"🕒 Останнє оновлення: {updated}")
+    lines.append(f"🕒 Оновлено: {updated}")
     return "\n".join(lines)
 
 
@@ -436,6 +439,118 @@ def publish(message, sender):
     return True
 
 
+def outage_intervals(slots):
+    """Return the (start, end) of each outage in minutes from midnight."""
+    if not isinstance(slots, list) or len(slots) != 48 or any(
+        slot not in (0, 1) for slot in slots
+    ):
+        return []
+    intervals = []
+    start = None
+    for index, slot in enumerate(slots + [0]):
+        if slot and start is None:
+            start = index
+        elif not slot and start is not None:
+            intervals.append((start * 30, index * 30))
+            start = None
+    return intervals
+
+
+def create_reminder(minutes, start, end):
+    return (
+        f"🔔 До відключення залишилось {minutes} хв\n\n"
+        f"🔴 {format_time(start)}–{format_time(end)}"
+    )
+
+
+def prune_reminder_history(history, now):
+    # Keep current/future dates and yesterday; leave existing schedule history untouched.
+    cutoff = (now.date() - timedelta(days=1)).isoformat()
+    for field in ("_schedule_publications", "_reminders"):
+        entries = history.get(field, {})
+        for key in list(entries):
+            if key[:10] < cutoff:
+                del entries[key]
+
+
+def remember_schedule_publication(history, date_key, slots, now):
+    # Called only after a production channel has acknowledged the full schedule.
+    history.setdefault("_schedule_publications", {})[date_key] = {
+        "sent_at": now.isoformat(),
+        "slots": list(slots)
+    }
+    prune_reminder_history(history, now)
+
+
+def recently_published(history, date_key, start, now):
+    publication = history.get("_schedule_publications", {}).get(date_key)
+    if not isinstance(publication, dict):
+        return False
+    try:
+        sent_at = datetime.fromisoformat(publication["sent_at"])
+        age = (now - sent_at).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return False
+    if not 0 <= age <= RECENT_PUBLICATION_MINUTES * 60:
+        return False
+    # The published schedule must include an outage with the same start.
+    return any(
+        published_start == start
+        for published_start, _ in outage_intervals(publication.get("slots"))
+    )
+
+
+def check_reminders(schedules, history, sender, persist, now=None):
+    """Send at most one reminder per outage start, independently per channel."""
+    # schedules contains only newly verified official schedules for this run.
+    for date_key, slots in sorted(schedules.items()):
+        date = datetime.fromisoformat(date_key).date()
+        for start, end in outage_intervals(slots):
+            current = now if now is not None else datetime.now(KYIV)
+            starts_at = datetime(
+                date.year, date.month, date.day, tzinfo=KYIV
+            ) + timedelta(minutes=start)
+            seconds = (starts_at.timestamp() - current.timestamp())
+            if not 0 < seconds <= REMINDER_MINUTES * 60:
+                continue
+
+            if start == 0:
+                previous_date = (date - timedelta(days=1)).isoformat()
+                previous = schedules.get(previous_date)
+                # Do not announce a continuation across midnight as a new outage.
+                if not isinstance(previous, list) or len(previous) != 48 or previous[-1]:
+                    print("Нагадування: початок опівночі не підтверджено")
+                    continue
+
+            key = f"{date_key}T{format_time(start)}"
+            if key in history.get("_reminders", {}):
+                print(f"Нагадування {key}: вже оброблено")
+                continue
+
+            if recently_published(history, date_key, start, current):
+                print(f"Нагадування {key}: пропущено — графік опубліковано за останні 30 хв")
+                if sender is not None:
+                    # Keep the suppression for this interval even if 30 minutes
+                    # pass before the next run. This is not a sent reminder.
+                    history.setdefault("_reminders", {})[key] = {
+                        "status": "suppressed",
+                        "at": current.isoformat()
+                    }
+                    prune_reminder_history(history, current)
+                    persist()
+                continue
+
+            message = create_reminder(ceil(seconds / 60), start, end)
+            if publish(message, sender):
+                sent_at = now if now is not None else datetime.now(KYIV)
+                history.setdefault("_reminders", {})[key] = {
+                    "status": "sent",
+                    "at": sent_at.isoformat()
+                }
+                prune_reminder_history(history, sent_at)
+                persist()
+
+
 def check_emergency(operator, state, sender, persist):
     emergency = operator.get("hasEmergency")
 
@@ -502,7 +617,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both"), default="normal")
+    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder"), default="normal")
     args = parser.parse_args()
     dry_run = args.dry_run
     print("Режим запуску:", args.mode)
@@ -512,11 +627,23 @@ def main():
     test_viber_token = os.environ.get("VIBER_TEST_CHANNEL_TOKEN", "").strip()
     test_viber_id = os.environ.get("VIBER_TEST_SENDER_ID", "").strip()
     images_token = os.environ.get("IMAGES_REPO_TOKEN", "").strip()
-    if viber_test and (not all((test_viber_token, test_viber_id, images_token)) or test_viber_token == os.environ.get("VIBER_CHANNEL_TOKEN") or test_viber_id == os.environ.get("VIBER_SENDER_ID")):
-        raise SystemExit("Viber тест: потрібні окремі тестові секрети та IMAGES_REPO_TOKEN")
+    if viber_test and (not all((test_viber_token, test_viber_id)) or (mode != "reminder" and not images_token) or test_viber_token == os.environ.get("VIBER_CHANNEL_TOKEN") or test_viber_id == os.environ.get("VIBER_SENDER_ID")):
+        raise SystemExit("Viber тест: потрібні окремі тестові секрети (для графіків також IMAGES_REPO_TOKEN)")
     test_chat = os.environ.get("TELEGRAM_TEST_CHAT_ID", "").strip()
     if test_mode and not viber_test and (not token or not test_chat.isascii() or not test_chat.isdecimal() or int(test_chat) <= 0):
         raise SystemExit("Тест: потрібні токен і додатний числовий TELEGRAM_TEST_CHAT_ID")
+    if test_mode and mode == "reminder":
+        # Fixed sample, isolated from production history and all schedule APIs.
+        message = create_reminder(15, 18 * 60 + 30, 20 * 60 + 30)
+        message += "\n\nТестове повідомлення"
+        sender = (
+            (lambda text: send_viber(text, test_viber_token, test_viber_id))
+            if viber_test else
+            (lambda text: send_telegram(text, token, test_chat))
+        )
+        publish(message, None if dry_run else sender)
+        return
+
     state = load_state()
     errors = []
     queue, operator = {}, {}
@@ -621,6 +748,7 @@ def main():
                 errors.append(f"{name}: {error}")
 
     received = 0
+    reminder_schedules = {}
 
     for day, offset in [("today", 0), ("tomorrow", 1)]:
         if mode not in ("normal", "both", day):
@@ -644,6 +772,8 @@ def main():
             cache[key] = chosen
             persist()
         slots = chosen["slots"]
+        if mode == "normal" and healthy is True and reason == "Офіційний":
+            reminder_schedules[key] = slots
         display_updated = chosen["updated"]
         if chosen["source"] == "official":
             display_updated = datetime.fromisoformat(display_updated).strftime("%H:%M")
@@ -700,11 +830,29 @@ def main():
                     schedule_sender = lambda text: send_viber_photo(text, viber_token, viber_id, slots, images_token)
                 if publish(message, schedule_sender):
                     history[key] = slots
+                    if not test_mode:
+                        remember_schedule_publication(
+                            history, key, slots, datetime.now(KYIV)
+                        )
                     persist()
 
             except RuntimeError as error:
                 errors.append(f"{name}: {error}")
 
+
+    if mode == "normal" and not test_mode:
+        print("\n=== Нагадування ===")
+        if operator.get("hasEmergency") is not False:
+            print("Нагадування пропущено: аварійний режим або його статус невідомий")
+        elif healthy is not True or not reminder_schedules:
+            print("Нагадування пропущено: офіційний графік не підтверджено")
+        else:
+            for name, history, sender in channels:
+                print(f"Канал: {name}")
+                try:
+                    check_reminders(reminder_schedules, history, sender, persist)
+                except (RuntimeError, ValueError) as error:
+                    errors.append(f"{name}: нагадування: {error}")
 
     expected = 1 if mode in ("today", "tomorrow") else 2
     print(f"\nОтримано графіків: {received}/{expected}")

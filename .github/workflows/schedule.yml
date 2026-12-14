@@ -18,6 +18,8 @@ on:
           - test-viber-today
           - test-viber-tomorrow
           - test-viber-both
+          - test-reminder
+          - test-viber-reminder
 permissions:
   contents: write
 concurrency:
