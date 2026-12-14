@@ -376,7 +376,7 @@ def send_viber_photo(message, token, sender_id, slots, images_token, *, test=Fal
         started = perf_counter()
         prefix = "test" if test else "schedule"
         filename = f"{prefix}-{datetime.now(KYIV):%Y%m%d-%H%M%S}-{uuid4().hex}.jpg"
-        repo = "my-igor-v/svitlo-ludyn-images"
+        repo = "my-igor-v/svitlo-volyn-31-images"
         response = requests.put(
             f"https://api.github.com/repos/{repo}/contents/{filename}",
             headers={"Authorization": f"Bearer {images_token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
