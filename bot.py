@@ -213,6 +213,48 @@ def create_message(date, slots, updated, changed, now=None):
     return "\n".join(lines)
 
 
+def create_schedule_image(slots):
+    from io import BytesIO
+    from PIL import Image, ImageDraw, ImageFont
+
+    if len(slots) != 48 or any(v not in (0, 1) for v in slots):
+        raise RuntimeError("Некоректні інтервали для зображення")
+
+    image = Image.new("RGB", (1200, 180), "#172532")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=32)
+    colors = ("#008c55", "#ef4148")
+    for hour in range(24):
+        x = 6 + hour * 50
+        cell = Image.new("RGB", (44, 96), colors[slots[2 * hour]])
+        ImageDraw.Draw(cell).rectangle((22, 0, 43, 95), fill=colors[slots[2 * hour + 1]])
+        mask = Image.new("L", cell.size, 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, 43, 95), radius=8, fill=255)
+        image.paste(cell, (x, 12), mask)
+        draw.text((x + 22, 140), f"{hour:02d}", font=font, fill="#e1e7ed", anchor="mm")
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def send_telegram_photo(message, token, chat_id, slots):
+    photo = create_schedule_image(slots)
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/sendPhoto",
+            data={"chat_id": chat_id, "caption": message,
+                  "show_caption_above_media": "true"},
+            files={"photo": ("schedule.png", photo, "image/png")},
+            timeout=30
+        )
+        if not response.ok:
+            raise RuntimeError(f"Помилка Telegram фото: HTTP {response.status_code}")
+        if not response.json().get("ok"):
+            raise RuntimeError("Telegram не підтвердив надсилання фото")
+    except (requests.RequestException, ValueError) as error:
+        raise RuntimeError(f"Помилка Telegram фото: {type(error).__name__}") from None
+
+
 def send_telegram(message, token, chat_id=CHANNEL):
     try:
         response = requests.post(
@@ -406,7 +448,7 @@ def main():
 
     if test_mode:
         channels = [("Особистий Telegram", state, None if dry_run else
-                     lambda message: send_telegram(message, token, test_chat))]
+                     lambda message: send_telegram_photo(message, token, test_chat, slots))]
         def persist():
             pass
     else:
