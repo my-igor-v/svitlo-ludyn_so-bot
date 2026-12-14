@@ -342,6 +342,77 @@ def send_viber(message, token, sender_id):
         raise RuntimeError("Помилка запиту Viber") from None
 
 
+def send_viber_photo(message, token, sender_id, slots, images_token):
+    from io import BytesIO
+    from uuid import uuid4
+    from base64 import b64encode
+    from time import sleep
+    started = perf_counter()
+    try:
+        from PIL import Image
+        info, caption_lines = [], []
+        for line in message.splitlines():
+            if line.startswith(("⏱", "⏳")):
+                label, value = line[1:].lstrip("\ufe0f ").split(": ", 1)
+                kind = "total" if line.startswith("⏳") else ("restore" if "увімкнення" in label else "off")
+                info.append((kind, label + ": ", value))
+            else:
+                caption_lines.append(line)
+        with Image.open(BytesIO(create_schedule_image(slots, info))) as original:
+            content = original.crop((100, 0, 1100, 400)).resize((1130, 452), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGB", (1200, 550), "#172532")
+            canvas.paste(content, (35, 49))
+            output = BytesIO()
+            canvas.save(output, format="JPEG", quality=95)
+        photo = output.getvalue()
+        caption = "\n".join(caption_lines)
+        if len(photo) > 1000000 or len(caption) > 768:
+            raise ValueError("Перевищено ліміт Viber")
+        print(f"Viber JPEG: {perf_counter()-started:.3f} с; {len(photo)} байт")
+        started = perf_counter()
+        filename = f"test-{datetime.now(KYIV):%Y%m%d-%H%M%S}-{uuid4().hex}.jpg"
+        repo = "my-igor-v/svitlo-ludyn-images"
+        response = requests.put(
+            f"https://api.github.com/repos/{repo}/contents/{filename}",
+            headers={"Authorization": f"Bearer {images_token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+            json={"message": "Upload test Viber schedule", "content": b64encode(photo).decode("ascii"), "branch": "main"},
+            timeout=20, allow_redirects=False)
+        if response.status_code != 201:
+            raise RuntimeError(f"GitHub HTTP {response.status_code}")
+        print(f"GitHub upload: {perf_counter()-started:.3f} с")
+        media = f"https://raw.githubusercontent.com/{repo}/main/{filename}"
+        started = perf_counter()
+        for delay in (0, 1, 3):
+            sleep(delay)
+            try:
+                check = requests.get(media, timeout=8, allow_redirects=False)
+                if check.status_code == 200 and check.content == photo:
+                    break
+            except requests.RequestException:
+                pass
+        else:
+            raise RuntimeError("Зображення ще недоступне")
+        print(f"GitHub raw: {perf_counter()-started:.3f} с")
+    except Exception as error:
+        print(f"Viber підготовка фото: {type(error).__name__}; резервний текст")
+        return send_viber(message, token, sender_id)
+    started = perf_counter()
+    try:
+        response = requests.post("https://chatapi.viber.com/pa/post",
+            headers={"X-Viber-Auth-Token": token},
+            json={"auth_token": token, "from": sender_id, "type": "picture", "text": caption, "media": media},
+            timeout=30, allow_redirects=False)
+        result = response.json()
+        if response.ok and isinstance(result, dict) and result.get("status") == 0:
+            return
+        print(f"Viber фото не підтверджено: HTTP {response.status_code}; резервний текст, можливий дубль")
+    except (requests.RequestException, ValueError) as error:
+        print(f"Viber фото: {type(error).__name__}; резервний текст, можливий дубль")
+    finally:
+        print(f"Viber picture: {perf_counter()-started:.3f} с")
+    return send_viber(message, token, sender_id)
+
+
 def publish(message, sender):
     print(message)
     if sender is None:
@@ -418,14 +489,20 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both"), default="normal")
+    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both"), default="normal")
     args = parser.parse_args()
     dry_run = args.dry_run
     print("Режим запуску:", args.mode)
     test_mode = args.mode.startswith("test-")
-    mode = args.mode.removeprefix("test-")
+    viber_test = args.mode.startswith("test-viber-")
+    mode = args.mode.removeprefix("test-viber-") if viber_test else args.mode.removeprefix("test-")
+    test_viber_token = os.environ.get("VIBER_TEST_CHANNEL_TOKEN", "").strip()
+    test_viber_id = os.environ.get("VIBER_TEST_SENDER_ID", "").strip()
+    images_token = os.environ.get("IMAGES_REPO_TOKEN", "").strip()
+    if viber_test and (not all((test_viber_token, test_viber_id, images_token)) or test_viber_token == os.environ.get("VIBER_CHANNEL_TOKEN") or test_viber_id == os.environ.get("VIBER_SENDER_ID")):
+        raise SystemExit("Viber тест: потрібні окремі тестові секрети та IMAGES_REPO_TOKEN")
     test_chat = os.environ.get("TELEGRAM_TEST_CHAT_ID", "").strip()
-    if test_mode and (not token or not test_chat.isascii() or not test_chat.isdecimal() or int(test_chat) <= 0):
+    if test_mode and not viber_test and (not token or not test_chat.isascii() or not test_chat.isdecimal() or int(test_chat) <= 0):
         raise SystemExit("Тест: потрібні токен і додатний числовий TELEGRAM_TEST_CHAT_ID")
     state = load_state()
     errors = []
@@ -492,8 +569,12 @@ def main():
         print("Монітор: перевірка статусу недоступна; захист графіків активний")
 
     if test_mode:
-        channels = [("Особистий Telegram", state, None if dry_run else
-                     lambda message: send_telegram(message, token, test_chat))]
+        if viber_test:
+            channels = [("Тестовий Viber", state.get("_viber", {}), None if dry_run else
+                         lambda message: send_viber(message, test_viber_token, test_viber_id))]
+        else:
+            channels = [("Особистий Telegram", state, None if dry_run else
+                         lambda message: send_telegram(message, token, test_chat))]
         def persist():
             pass
     else:
@@ -600,6 +681,8 @@ def main():
                 if sender is not None and name in ("Telegram", "Особистий Telegram"):
                     chat_id = test_chat if test_mode else CHANNEL
                     schedule_sender = lambda text: send_telegram_photo(text, token, chat_id, slots)
+                if sender is not None and name == "Тестовий Viber":
+                    schedule_sender = lambda text: send_viber_photo(text, test_viber_token, test_viber_id, slots, images_token)
                 if publish(message, schedule_sender):
                     history[key] = slots
                     persist()
