@@ -342,7 +342,11 @@ def send_viber(message, token, sender_id):
         raise RuntimeError("Помилка запиту Viber") from None
 
 
-def send_viber_photo(message, token, sender_id, slots, images_token):
+def send_viber_photo(message, token, sender_id, slots, images_token, *, test=False):
+    if not images_token:
+        print("Viber: IMAGES_REPO_TOKEN відсутній; резервний текст")
+        return send_viber(message, token, sender_id)
+
     from io import BytesIO
     from uuid import uuid4
     from base64 import b64encode
@@ -370,12 +374,13 @@ def send_viber_photo(message, token, sender_id, slots, images_token):
             raise ValueError("Перевищено ліміт Viber")
         print(f"Viber JPEG: {perf_counter()-started:.3f} с; {len(photo)} байт")
         started = perf_counter()
-        filename = f"test-{datetime.now(KYIV):%Y%m%d-%H%M%S}-{uuid4().hex}.jpg"
+        prefix = "test" if test else "schedule"
+        filename = f"{prefix}-{datetime.now(KYIV):%Y%m%d-%H%M%S}-{uuid4().hex}.jpg"
         repo = "my-igor-v/svitlo-ludyn-images"
         response = requests.put(
             f"https://api.github.com/repos/{repo}/contents/{filename}",
             headers={"Authorization": f"Bearer {images_token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
-            json={"message": "Upload test Viber schedule", "content": b64encode(photo).decode("ascii"), "branch": "main"},
+            json={"message": "Upload test Viber schedule" if test else "Upload Viber schedule", "content": b64encode(photo).decode("ascii"), "branch": "main"},
             timeout=20, allow_redirects=False)
         if response.status_code != 201:
             raise RuntimeError(f"GitHub HTTP {response.status_code}")
@@ -682,7 +687,9 @@ def main():
                     chat_id = test_chat if test_mode else CHANNEL
                     schedule_sender = lambda text: send_telegram_photo(text, token, chat_id, slots)
                 if sender is not None and name == "Тестовий Viber":
-                    schedule_sender = lambda text: send_viber_photo(text, test_viber_token, test_viber_id, slots, images_token)
+                    schedule_sender = lambda text: send_viber_photo(text, test_viber_token, test_viber_id, slots, images_token, test=True)
+                elif sender is not None and name == "Viber":
+                    schedule_sender = lambda text: send_viber_photo(text, viber_token, viber_id, slots, images_token)
                 if publish(message, schedule_sender):
                     history[key] = slots
                     persist()
