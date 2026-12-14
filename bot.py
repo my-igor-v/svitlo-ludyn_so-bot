@@ -2,6 +2,7 @@
 import requests
 import os
 import json
+from time import perf_counter
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -261,31 +262,42 @@ def create_schedule_image(slots, info=()):
 
 
 def send_telegram_photo(message, token, chat_id, slots):
-    info = []
-    caption_lines = []
-    for line in message.splitlines():
-        if line.startswith(("⏱", "⏳")):
-            label, value = line[1:].lstrip("\ufe0f ").split(": ", 1)
-            kind = "total" if line.startswith("⏳") else ("restore" if "увімкнення" in label else "off")
-            info.append((kind, label + ": ", value))
-        else:
-            caption_lines.append(line)
-    photo = create_schedule_image(slots, info)
-    message = "\n".join(caption_lines)
+    started = perf_counter()
+    try:
+        info = []
+        caption_lines = []
+        for line in message.splitlines():
+            if line.startswith(("⏱", "⏳")):
+                label, value = line[1:].lstrip("\ufe0f ").split(": ", 1)
+                kind = "total" if line.startswith("⏳") else ("restore" if "увімкнення" in label else "off")
+                info.append((kind, label + ": ", value))
+            else:
+                caption_lines.append(line)
+        photo = create_schedule_image(slots, info)
+        caption = "\n".join(caption_lines)
+    except Exception as error:
+        print(f"Генерація PNG: {type(error).__name__}; резервний текст")
+        return send_telegram(message, token, chat_id)
+    print(f"Генерація PNG: {perf_counter()-started:.3f} с; {len(photo)} байт")
+    started = perf_counter()
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendPhoto",
-            data={"chat_id": chat_id, "caption": message,
+            data={"chat_id": chat_id, "caption": caption,
                   "show_caption_above_media": "true"},
             files={"photo": ("schedule.png", photo, "image/png")},
             timeout=30
         )
-        if not response.ok:
-            raise RuntimeError(f"Помилка Telegram фото: HTTP {response.status_code}")
-        if not response.json().get("ok"):
-            raise RuntimeError("Telegram не підтвердив надсилання фото")
+        result = response.json()
     except (requests.RequestException, ValueError) as error:
-        raise RuntimeError(f"Помилка Telegram фото: {type(error).__name__}") from None
+        print(f"Фото: результат невідомий ({type(error).__name__}); резервний текст, можливий дубль")
+        return send_telegram(message, token, chat_id)
+    finally:
+        print(f"Запит sendPhoto: {perf_counter()-started:.3f} с")
+    if response.ok and isinstance(result, dict) and result.get("ok") is True:
+        return
+    print(f"Фото не підтверджено: HTTP {response.status_code}; резервний текст")
+    return send_telegram(message, token, chat_id)
 
 
 def send_telegram(message, token, chat_id=CHANNEL):
@@ -481,7 +493,7 @@ def main():
 
     if test_mode:
         channels = [("Особистий Telegram", state, None if dry_run else
-                     lambda message: send_telegram_photo(message, token, test_chat, slots))]
+                     lambda message: send_telegram(message, token, test_chat))]
         def persist():
             pass
     else:
@@ -584,7 +596,11 @@ def main():
                     now=now
                 )
 
-                if publish(message, sender):
+                schedule_sender = sender
+                if sender is not None and name in ("Telegram", "Особистий Telegram"):
+                    chat_id = test_chat if test_mode else CHANNEL
+                    schedule_sender = lambda text: send_telegram_photo(text, token, chat_id, slots)
+                if publish(message, schedule_sender):
                     history[key] = slots
                     persist()
 
