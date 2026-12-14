@@ -8,4 +8,4 @@
 - Сповіщення про зміни графіків.
 - Інформування про загальний аварійний режим Волиньобленерго.
 
-Telegram-канал: [@svitlo_ludyn_so](https://t.me/svitlo_ludyn_so)
+Telegram-канал: [@svitlo_volyn_3_1](https://t.me/svitlo_volyn_3_1)
