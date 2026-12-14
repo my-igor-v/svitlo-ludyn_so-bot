@@ -233,12 +233,20 @@ def create_schedule_image(slots, info=()):
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, 35, 68), radius=8, fill=255)
         image.paste(cell, (x, 62), mask)
         draw.text((x + 18, 151), f"{hour:02d}", font=font, fill="#e1e7ed", anchor="mm")
-    try:
-        regular = ImageFont.truetype("DejaVuSans.ttf", 42)
-        bold = ImageFont.truetype("DejaVuSans-Bold.ttf", 42)
-    except OSError:
-        regular = ImageFont.truetype("arial.ttf", 42)
-        bold = ImageFont.truetype("arialbd.ttf", 42)
+    for size in range(46, 30, -1):
+        try:
+            regular = ImageFont.truetype("DejaVuSans.ttf", size)
+            bold = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
+        except OSError:
+            regular = ImageFont.truetype("arial.ttf", size)
+            bold = ImageFont.truetype("arialbd.ttf", size)
+
+        if all(
+            158 + regular.getlength(label)
+            + bold.getlength(value) <= 1088
+            for _, label, value in info
+        ):
+            break
     for index, (kind, label, value) in enumerate(info):
         y = 220 + index * 62
         x = 106
