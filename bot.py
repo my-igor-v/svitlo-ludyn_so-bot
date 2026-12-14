@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 
 API_URL = "https://api.lapka.help/v1/regions/lutsk/queues/3.1"
-CHANNEL = "@svitlo_ludyn_so"
+CHANNEL = -1005797244247
 STATE_FILE = Path("state.json")
 KYIV = ZoneInfo("Europe/Kyiv")
 
