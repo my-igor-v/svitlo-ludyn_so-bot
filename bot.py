@@ -276,7 +276,7 @@ def send_telegram_photo(message, token, chat_id, slots):
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendPhoto",
             data={"chat_id": chat_id, "caption": message,
-                  "show_caption_above_media": "false"},
+                  "show_caption_above_media": "true"},
             files={"photo": ("schedule.png", photo, "image/png")},
             timeout=30
         )
