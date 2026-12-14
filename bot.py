@@ -233,11 +233,11 @@ def create_schedule_image(slots, info=()):
         image.paste(cell, (x, 62), mask)
         draw.text((x + 18, 151), f"{hour:02d}", font=font, fill="#e1e7ed", anchor="mm")
     try:
-        regular = ImageFont.truetype("DejaVuSans.ttf", 34)
-        bold = ImageFont.truetype("DejaVuSans-Bold.ttf", 34)
+        regular = ImageFont.truetype("DejaVuSans.ttf", 38)
+        bold = ImageFont.truetype("DejaVuSans-Bold.ttf", 38)
     except OSError:
-        regular = ImageFont.truetype("arial.ttf", 34)
-        bold = ImageFont.truetype("arialbd.ttf", 34)
+        regular = ImageFont.truetype("arial.ttf", 38)
+        bold = ImageFont.truetype("arialbd.ttf", 38)
     for index, (kind, label, value) in enumerate(info):
         y = 220 + index * 62
         x = 106
