@@ -458,7 +458,7 @@ def outage_intervals(slots):
 
 def create_reminder(minutes, start, end):
     return (
-        f"🔔 До відключення залишилось {minutes} хв\n\n"
+        f"🔔 {minutes} хв до відключення\n\n"
         f"🔴 {format_time(start)}–{format_time(end)}"
     )
 
