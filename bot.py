@@ -225,12 +225,12 @@ def schedule_changes(previous_slots, slots, current_minutes):
         if len(matches) != 1 or len(old_to_new[matches[0]]) != 1:
             continue  # Split/merge or otherwise ambiguous correspondence.
         old_start, old_end = matches[0]
-        if old_start == start:
-            difference = end - old_end
+        if old_start == start or old_end == end:
+            difference = (end - start) - (old_end - old_start)
             if difference > 0:
-                note = f"продовжено на {format_duration(difference)}"
+                note = "продовжено"
             elif difference < 0:
-                note = f"скорочено на {format_duration(-difference)}"
+                note = "скорочено"
             else:
                 continue
 
@@ -244,9 +244,7 @@ def schedule_changes(previous_slots, slots, current_minutes):
                     f"({note}; за графіком завершено)"
                 ))
         elif end > current_minutes and end - start == old_end - old_start:
-            difference = start - old_start
-            direction = "пізніше" if difference > 0 else "раніше"
-            notes[new] = f"перенесено на {format_duration(abs(difference))} {direction}"
+            notes[new] = "перенесено"
 
     return notes, [message for _, message in sorted(notices)]
 
