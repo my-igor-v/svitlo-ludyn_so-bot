@@ -171,18 +171,84 @@ def format_duration(minutes):
     return " ".join(parts) or "0 хв"
 
 
-def current_outage_note(previous_slots, start, end):
-    # Compare the end of the same scheduled interval. A moved start is not
-    # automatically an extension/shortening, nor is a newly added outage.
-    for old_start, old_end in outage_intervals(previous_slots):
+def valid_schedule_slots(slots):
+    return (
+        isinstance(slots, list) and len(slots) == 48
+        and all(slot in (0, 1) for slot in slots)
+    )
+
+
+def intervals_overlap(first, second):
+    return max(first[0], second[0]) < min(first[1], second[1])
+
+
+def schedule_changes(previous_slots, slots, current_minutes):
+    """Describe unambiguous changes against the last published daily schedule.
+
+    current_minutes is relative to the schedule's date (negative for tomorrow).
+    Overlapping one-to-one intervals may be compared; split/merge cases must
+    not be misclassified as moves. A disjoint removal/addition is reported
+    explicitly without asserting that the two intervals are related.
+    """
+    notes = {}
+    notices = []
+    if not valid_schedule_slots(previous_slots) or not valid_schedule_slots(slots):
+        return notes, notices
+
+    previous = outage_intervals(previous_slots)
+    current = outage_intervals(slots)
+    old_to_new = {
+        old: [new for new in current if intervals_overlap(old, new)]
+        for old in previous
+    }
+    new_to_old = {
+        new: [old for old in previous if intervals_overlap(old, new)]
+        for new in current
+    }
+
+    for old in previous:
+        start, end = old
+        if end <= current_minutes or old_to_new[old]:
+            continue
+        # If the removed interval was already underway, clarify that only the
+        # schedule changed, not necessarily the physical supply status.
+        note = "скасовано" if start > current_minutes else "скасовано за графіком"
+        notices.append((start, f"🟢 {format_time(start)}–{format_time(end)} ({note})"))
+
+    for new in current:
+        start, end = new
+        matches = new_to_old[new]
+        if not matches:
+            if end > current_minutes:
+                notes[new] = "додано"
+            continue
+        if len(matches) != 1 or len(old_to_new[matches[0]]) != 1:
+            continue  # Split/merge or otherwise ambiguous correspondence.
+        old_start, old_end = matches[0]
         if old_start == start:
             difference = end - old_end
             if difference > 0:
-                return f"продовжено на {format_duration(difference)}"
-            if difference < 0:
-                return f"скорочено на {format_duration(-difference)}"
-            break
-    return "триває за графіком"
+                note = f"продовжено на {format_duration(difference)}"
+            elif difference < 0:
+                note = f"скорочено на {format_duration(-difference)}"
+            else:
+                continue
+
+            if end > current_minutes:
+                notes[new] = note
+            elif difference < 0 and old_end > current_minutes:
+                # A shortening has moved the scheduled end into the past.
+                notices.append((
+                    start,
+                    f"🟢 {format_time(start)}–{format_time(end)} "
+                    f"({note}; за графіком завершено)"
+                ))
+        elif end > current_minutes and end - start == old_end - old_start:
+            difference = start - old_start
+            direction = "пізніше" if difference > 0 else "раніше"
+            notes[new] = f"перенесено на {format_duration(abs(difference))} {direction}"
+
+    return notes, [message for _, message in sorted(notices)]
 
 
 def previous_published_slots(history, date_key):
@@ -202,6 +268,10 @@ def create_message(date, slots, updated, changed, now=None, previous_slots=None)
     lines = [f"📅 {title} на {date:%d.%m.%y}", ""]
     current_minutes = now.hour * 60 + now.minute
     day_offset = (date - now.date()).days * 1440
+    notes, notices = (
+        schedule_changes(previous_slots, slots, current_minutes - day_offset)
+        if changed else ({}, [])
+    )
     intervals = []
     countdown = None
     start = 0
@@ -214,19 +284,19 @@ def create_message(date, slots, updated, changed, now=None, previous_slots=None)
                 until_end = day_offset + end_minutes - current_minutes
                 if until_end > 0:
                     interval = f"🔴 {format_time(start_minutes)}–{format_time(end_minutes)}"
+                    note = notes.get((start_minutes, end_minutes))
                     if until_start <= 0:
-                        note = (
-                            current_outage_note(previous_slots, start_minutes, end_minutes)
-                            if changed else "триває за графіком"
-                        )
-                        interval += f" ({note})"
+                        note = note or "триває за графіком"
                         if countdown is None:
                             countdown = f"⏱ До увімкнення за графіком: {format_duration(until_end)}"
                     elif countdown is None:
                         countdown = f"⏱ До відключення: {format_duration(until_start)}"
+                    if note:
+                        interval += f" ({note})"
                     intervals.append(interval)
             start = i
 
+    lines.extend(notices)
     if intervals:
         lines.extend(intervals)
     elif date == now.date() and any(slots):
@@ -468,9 +538,7 @@ def publish(message, sender):
 
 def outage_intervals(slots):
     """Return the (start, end) of each outage in minutes from midnight."""
-    if not isinstance(slots, list) or len(slots) != 48 or any(
-        slot not in (0, 1) for slot in slots
-    ):
+    if not valid_schedule_slots(slots):
         return []
     intervals = []
     start = None
