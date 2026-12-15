@@ -337,7 +337,7 @@ def create_schedule_image(slots, info=()):
         mask = Image.new("L", cell.size, 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, 35, 68), radius=8, fill=255)
         image.paste(cell, (x, 62), mask)
-        draw.text((x + 18, 151), f"{hour:02d}", font=font, fill="#e1e7ed", anchor="mm")
+        draw.text((x + 18, 151), f"{hour:02d}", font=font, fill="#93acc3", anchor="mm")
     # Shorten only the image label; keep the schedule qualification
     # in the plain-text fallback if sending an image fails.
     info = [
