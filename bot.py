@@ -161,6 +161,13 @@ def get_current_slot(date, now):
     return 0
 
 
+def has_remaining_outages(date, slots, now):
+    """Decide whether the schedule still contains active or future outages."""
+    if date < now.date():
+        return False
+    return any(slots[get_current_slot(date, now):])
+
+
 def format_duration(minutes):
     hours, minutes = divmod(minutes, 60)
     parts = []
@@ -305,7 +312,7 @@ def create_message(date, slots, updated, changed, now=None, previous_slots=None)
     lines.append("")
     if countdown:
         lines.append(countdown)
-    if any(slots):
+    if intervals:
         total = f"{sum(slots) / 2:g}".replace(".", ",")
         lines.append(f"⏳ Без світла за добу: {total} год")
     lines.append(f"🕒 Оновлено: {updated}")
@@ -331,17 +338,21 @@ def create_schedule_image(slots, info=()):
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, 35, 68), radius=8, fill=255)
         image.paste(cell, (x, 62), mask)
         draw.text((x + 18, 151), f"{hour:02d}", font=font, fill="#e1e7ed", anchor="mm")
+    # Shorten only the image label; keep the schedule qualification
+    # in the plain-text fallback if sending an image fails.
+    info = [
+        (kind, "До увімкнення: " if kind == "restore" else label, value)
+        for kind, label, value in info
+    ]
     for size in range(46, 30, -1):
         try:
             regular = ImageFont.truetype("DejaVuSans.ttf", size)
-            bold = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
         except OSError:
             regular = ImageFont.truetype("arial.ttf", size)
-            bold = ImageFont.truetype("arialbd.ttf", size)
 
         if all(
             158 + regular.getlength(label)
-            + bold.getlength(value) <= 1088
+            + regular.getlength(value) <= 1088
             for _, label, value in info
         ):
             break
@@ -359,9 +370,9 @@ def create_schedule_image(slots, info=()):
             draw.line((x+12,y-24,x+26,y-24), fill=color, width=4)
             draw.line((x+19,y-9,x+19,y+1,x+26,y+5), fill=color, width=3)
         tx = 158
-        draw.text((tx,y), label, font=regular, fill="#e1e7ed", anchor="lm")
+        draw.text((tx,y), label, font=regular, fill="#93acc3", anchor="lm")
         tx += draw.textlength(label, font=regular)
-        draw.text((tx,y), value, font=bold, fill="#e1e7ed", anchor="lm")
+        draw.text((tx,y), value, font=regular, fill="#ffffff", anchor="lm")
     output = BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()
@@ -915,13 +926,14 @@ def main():
                 )
 
                 schedule_sender = sender
-                if sender is not None and name in ("Telegram", "Особистий Telegram"):
-                    chat_id = test_chat if test_mode else CHANNEL
-                    schedule_sender = lambda text: send_telegram_photo(text, token, chat_id, slots)
-                if sender is not None and name == "Тестовий Viber":
-                    schedule_sender = lambda text: send_viber_photo(text, test_viber_token, test_viber_id, slots, images_token, test=True)
-                elif sender is not None and name == "Viber":
-                    schedule_sender = lambda text: send_viber_photo(text, viber_token, viber_id, slots, images_token)
+                if sender is not None and has_remaining_outages(date, slots, now):
+                    if name in ("Telegram", "Особистий Telegram"):
+                        chat_id = test_chat if test_mode else CHANNEL
+                        schedule_sender = lambda text: send_telegram_photo(text, token, chat_id, slots)
+                    elif name == "Тестовий Viber":
+                        schedule_sender = lambda text: send_viber_photo(text, test_viber_token, test_viber_id, slots, images_token, test=True)
+                    elif name == "Viber":
+                        schedule_sender = lambda text: send_viber_photo(text, viber_token, viber_id, slots, images_token)
                 if publish(message, schedule_sender):
                     history[key] = slots
                     if not test_mode:
