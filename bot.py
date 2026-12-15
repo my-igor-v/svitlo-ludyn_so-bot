@@ -171,7 +171,30 @@ def format_duration(minutes):
     return " ".join(parts) or "0 хв"
 
 
-def create_message(date, slots, updated, changed, now=None):
+def current_outage_note(previous_slots, start, end):
+    # Compare the end of the same scheduled interval. A moved start is not
+    # automatically an extension/shortening, nor is a newly added outage.
+    for old_start, old_end in outage_intervals(previous_slots):
+        if old_start == start:
+            difference = end - old_end
+            if difference > 0:
+                return f"продовжено на {format_duration(difference)}"
+            if difference < 0:
+                return f"скорочено на {format_duration(-difference)}"
+            break
+    return "триває за графіком"
+
+
+def previous_published_slots(history, date_key):
+    # Prefer the last confirmed publication, not an update of past slots that
+    # was intentionally not sent. Older state files may only contain slots.
+    publication = history.get("_schedule_publications", {}).get(date_key)
+    if isinstance(publication, dict) and "slots" in publication:
+        return publication["slots"]
+    return history.get(date_key)
+
+
+def create_message(date, slots, updated, changed, now=None, previous_slots=None):
     if now is None:
         now = datetime.now(KYIV)
 
@@ -192,7 +215,11 @@ def create_message(date, slots, updated, changed, now=None):
                 if until_end > 0:
                     interval = f"🔴 {format_time(start_minutes)}–{format_time(end_minutes)}"
                     if until_start <= 0:
-                        interval += " (триває за графіком)"
+                        note = (
+                            current_outage_note(previous_slots, start_minutes, end_minutes)
+                            if changed else "триває за графіком"
+                        )
+                        interval += f" ({note})"
                         if countdown is None:
                             countdown = f"⏱ До увімкнення за графіком: {format_duration(until_end)}"
                     elif countdown is None:
@@ -817,7 +844,8 @@ def main():
                     slots,
                     display_updated,
                     changed=key in history and previous_slots != slots,
-                    now=now
+                    now=now,
+                    previous_slots=previous_published_slots(history, key)
                 )
 
                 schedule_sender = sender
