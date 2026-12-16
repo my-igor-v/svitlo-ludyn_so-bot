@@ -22,6 +22,8 @@ REMINDER_MINUTES = 15
 RECENT_PUBLICATION_MINUTES = 30
 MORNING_REPOST_HOUR = 7
 MORNING_REPOST_END_HOUR = 8
+LAPKA_ALERT_SECONDS = 10 * 60
+LAPKA_REPEAT_SECONDS = 60 * 60
 
 MONTHS = [
     "січня", "лютого", "березня",
@@ -120,6 +122,35 @@ def get_data(api_key):
         raise RuntimeError(
             f"Помилка отримання API: {type(error).__name__}"
         ) from None
+
+
+
+def validate_lapka_data(data, now):
+    if not isinstance(data, dict):
+        raise ValueError("Некоректна відповідь API")
+    region, operator, queue = (data.get(k) for k in ("region", "operator", "queue"))
+    if not all(isinstance(x, dict) for x in (region, operator, queue)):
+        raise ValueError("Некоректна структура Лапки")
+
+    checks = (
+        ("Дата", region.get("todayDateIso"), now.date().isoformat()),
+        ("Регіон", region.get("slug"), "lutsk"),
+        ("Група", queue.get("id"), "3.1"),
+    )
+    mismatches = []
+    for label, actual, expected in checks:
+        # Не друкуємо весь JSON або заголовки авторизації. Обмежуємо
+        # значення полів і екрануємо службові символи для журналу.
+        shown = repr(actual[:80]) if isinstance(actual, str) else (
+            repr(actual)[:80] if type(actual) in (int, float, bool, type(None))
+            else f"<{type(actual).__name__}>"
+        )
+        print(f"Лапка | {label}: {shown}; очікується: {expected}")
+        if actual != expected:
+            mismatches.append(label.lower())
+    if mismatches:
+        raise ValueError("Некоректні поля Лапки: " + ", ".join(mismatches))
+    return region, operator, queue
 
 
 def convert_slots(raw_slots):
@@ -414,11 +445,13 @@ def format_telegram_schedule(message, source):
                 has_tomorrow = True
                 after_tomorrow_heading = True
         lines.append(text)
+    # Джерело тимчасово приховане за побажанням користувача.
     # official_link = f'<a href="{escape(OFFICIAL_SCHEDULE_URL, quote=True)}">Волиньобленерго</a>'
     # if source == "official":
     #     lines.extend(("", f"Джерело: {official_link}"))
     # elif source == "lapka":
     #     lines.extend(("", "Джерело: Лапка Світла"))
+    #     # Попередній перегляд на завтра додається лише з офіційного джерела.
     #     if has_tomorrow:
     #         lines.append(f"Джерело на завтра: {official_link}")
     return "\n".join(lines)
@@ -930,6 +963,99 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist):
     return not delivered
 
 
+
+def lapka_watchdog(state, now, error, persist):
+    """Track consecutive failed checks; True means GitHub fallback is needed."""
+    key = "_lapka_watchdog"
+    previous = state.get(key, {})
+    if not isinstance(previous, dict):
+        previous = {}
+
+    def elapsed(value):
+        try:
+            if not isinstance(value, str):
+                return None
+            timestamp = datetime.fromisoformat(value)
+            if timestamp.tzinfo is None:
+                return None
+            seconds = (now - timestamp).total_seconds()
+            return seconds if seconds >= 0 else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    # A successful check ends this outage. A recovery notice is necessary
+    # only when an alert was attempted (Telegram or GitHub fallback).
+    if error is None:
+        if not previous:
+            return False
+        if not previous.get("last_alert_at"):
+            state.pop(key, None)
+            persist()
+            print("Лапка | Дані знову доступні; збій був короткочасним")
+            return False
+
+        first_recovery = not previous.get("recovered_at")
+        if first_recovery:
+            previous["recovered_at"] = now.isoformat()
+            state[key] = previous
+            persist()
+        last_attempt = elapsed(previous.get("last_recovery_attempt_at"))
+        if last_attempt is not None and last_attempt < LAPKA_REPEAT_SECONDS:
+            print("Лапка | Відновлено; службове повідомлення очікує повторної спроби")
+            return False
+
+        message = "✅ Лапка Світла | Роботу відновлено. Дані знову проходять перевірку."
+        print(message)
+        delivered = send_monitor_watchdog(message)
+        if delivered:
+            state.pop(key, None)
+        else:
+            previous["last_recovery_attempt_at"] = now.isoformat()
+            state[key] = previous
+            print("Лапка | Не вдалося надіслати службове повідомлення про відновлення")
+        persist()
+        return not delivered
+
+    duration = elapsed(previous.get("since"))
+    if duration is None or previous.get("recovered_at"):
+        # A new failure after a valid check is a new incident, even if
+        # the previous recovery notification could not be delivered.
+        previous = {"since": now.isoformat(), "reason": error}
+        state[key] = previous
+        persist()
+        duration = 0
+    elif previous.get("reason") != error:
+        previous["reason"] = error
+        state[key] = previous
+        persist()
+
+    print(f"Лапка | Послідовні помилки: {int(duration // 60)} хв; причина: {error}")
+    last_alert = elapsed(previous.get("last_alert_at"))
+    if duration < LAPKA_ALERT_SECONDS:
+        print("Лапка | Очікування 10 хв перед службовим сповіщенням")
+        return False
+    if last_alert is not None and last_alert < LAPKA_REPEAT_SECONDS:
+        print("Лапка | Повторне сповіщення не потрібне")
+        return False
+
+    message = (
+        "⚠️ Лапка Світла | Дані не проходять перевірку "
+        f"протягом {int(duration // 60)} хв.\n"
+        f"Причина: {error}.\n"
+        "Офіційні підтверджені графіки обробляються незалежно. "
+        "Нагадування заблоковані, якщо аварійний статус невідомий."
+    )
+    print(message)
+    delivered = send_monitor_watchdog(message)
+    previous["last_alert_at"] = now.isoformat()
+    previous["reported_via"] = "telegram" if delivered else "github"
+    state[key] = previous
+    persist()
+    if not delivered:
+        print("Лапка | Службовий Telegram недоступний; резервне сповіщення GitHub")
+    return not delivered
+
+
 def main():
     api_key = os.environ.get("LAPKA_API_KEY")
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -967,21 +1093,30 @@ def main():
     state = load_state()
     errors = []
     queue, operator = {}, {}
-    try:
-        data = get_data(api_key) if api_key else None
-        if not data:
-            raise RuntimeError("Не задано LAPKA_API_KEY")
-        region, operator, queue = (data[k] for k in ("region", "operator", "queue"))
-        if not all(isinstance(x, dict) for x in (region, operator, queue)):
-            raise ValueError("Некоректна структура Лапки")
-        if region.get("todayDateIso") != datetime.now(KYIV).date().isoformat() or region.get("slug") != "lutsk" or queue.get("id") != "3.1":
-            raise ValueError("Некоректна дата, регіон або черга")
-        updated = operator.get("updatedAt") or region.get("updatedAt") or "невідомо"
-    except (RuntimeError, ValueError, TypeError) as error:
-        print("Лапка недоступна:", error)
-        errors.append("Лапка недоступна")
-        queue, operator, updated = {}, {}, "невідомо"
-    now = datetime.now(KYIV)
+    lapka_error = None
+    updated = "невідомо"
+    if not api_key or not api_key.strip():
+        # Відсутність секрету — помилка конфігурації, а не збій джерела.
+        errors.append("Лапка: не задано LAPKA_API_KEY")
+        lapka_error = "Не задано LAPKA_API_KEY"
+        print("Лапка недоступна:", lapka_error)
+        now = datetime.now(KYIV)
+    else:
+        try:
+            data = get_data(api_key)
+            # Одна дата для валідації Лапки та подальшого вибору графіків.
+            now = datetime.now(KYIV)
+            region, operator, queue = validate_lapka_data(data, now)
+            updated = operator.get("updatedAt") or region.get("updatedAt") or "невідомо"
+            if not isinstance(operator.get("hasEmergency"), bool):
+                lapka_error = "Аварійний статус невідомий"
+                print("Лапка |", lapka_error)
+        except (RuntimeError, ValueError, TypeError) as error:
+            lapka_error = str(error)
+            print("Лапка недоступна:", lapka_error)
+            # Не довіряємо застарілій черзі або аварійному статусу.
+            queue, operator, updated = {}, {}, "невідомо"
+            now = datetime.now(KYIV)
     today = now.date()
     # Один файл містить і свіжість, і перевірений графік: їх не можна змішати
     # з різними комітами архіву. Помилка однієї дати не блокує іншу.
@@ -1033,6 +1168,8 @@ def main():
         if mode == "normal" and not dry_run:
             if monitor_watchdog(state, now, heartbeat_age, monitor_status, persist):
                 errors.append("Контроль монітора: немає свіжого стану; службовий Telegram недоступний")
+            if lapka_watchdog(state, now, lapka_error, persist):
+                errors.append("Контроль Лапки: службовий Telegram недоступний")
 
         for name, history, sender in channels:
             print(f"\nАварійний режим: {name}")
@@ -1187,7 +1324,7 @@ def main():
         print("ПОМИЛКА:", error)
 
     # Непідтверджений або відсутній графік — очікуваний стан джерела.
-    # Про тривалий збій повідомляє окремий монітор; не дублюємо його щодві хвилини.
+    # Про тривалі збої сповіщають монітор та окремий контроль Лапки.
     if (mode != "normal" and received != expected) or errors:
         raise SystemExit(1)
 
