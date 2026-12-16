@@ -2,6 +2,7 @@
 import requests
 import os
 import json
+from html import escape
 from time import perf_counter
 from math import ceil
 
@@ -10,6 +11,10 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 
 API_URL = "https://api.lapka.help/v1/regions/lutsk/queues/3.1"
+OFFICIAL_SCHEDULE_URL = (
+    "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/"
+    "hrafik-vidkliuchen/pagephp.php#move&gsc.tab=0"
+)
 CHANNEL = -1005797244247
 STATE_FILE = Path("state.json")
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -392,7 +397,35 @@ def join_schedule_caption(lines):
     return "\n".join(result).strip()
 
 
-def send_telegram_photo(message, token, chat_id, slots):
+def format_telegram_schedule(message, source):
+    # Форматуємо лише публікації графіків, не нагадування/службові повідомлення.
+    lines = []
+    has_tomorrow = False
+    after_tomorrow_heading = False
+    for line in message.splitlines():
+        if after_tomorrow_heading and not line.strip():
+            continue
+        after_tomorrow_heading = False
+        text = escape(line)
+        if line.startswith(("📅 Графік на ", "📅 Оновлений графік на ", "📅 Завтра, ")):
+            icon, title = line.split(" ", 1)
+            text = f"{escape(icon)} <b><i>{escape(title)}</i></b>"
+            if line.startswith("📅 Завтра, "):
+                has_tomorrow = True
+                after_tomorrow_heading = True
+        lines.append(text)
+    official_link = f'<a href="{escape(OFFICIAL_SCHEDULE_URL, quote=True)}">Волиньобленерго</a>'
+    if source == "official":
+        lines.extend(("", f"Джерело: {official_link}"))
+    elif source == "lapka":
+        lines.extend(("", "Джерело: Лапка Світла"))
+        # Попередній перегляд на завтра додається лише з офіційного джерела.
+        if has_tomorrow:
+            lines.append(f"Джерело на завтра: {official_link}")
+    return "\n".join(lines)
+
+
+def send_telegram_photo(message, token, chat_id, slots, *, source=None):
     started = perf_counter()
     try:
         info = []
@@ -406,39 +439,47 @@ def send_telegram_photo(message, token, chat_id, slots):
                 caption_lines.append(line)
         photo = create_schedule_image(slots, info)
         caption = join_schedule_caption(caption_lines)
+        if source is not None:
+            caption = format_telegram_schedule(caption, source)
     except Exception as error:
         print(f"Генерація PNG: {type(error).__name__}; резервний текст")
-        return send_telegram(message, token, chat_id)
+        return send_telegram(message, token, chat_id, source=source)
     print(f"Генерація PNG: {perf_counter()-started:.3f} с; {len(photo)} байт")
     started = perf_counter()
+    data = {"chat_id": chat_id, "caption": caption, "show_caption_above_media": "true"}
+    if source is not None:
+        data["parse_mode"] = "HTML"
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendPhoto",
-            data={"chat_id": chat_id, "caption": caption,
-                  "show_caption_above_media": "true"},
+            data=data,
             files={"photo": ("schedule.png", photo, "image/png")},
             timeout=30
         )
         result = response.json()
     except (requests.RequestException, ValueError) as error:
         print(f"Фото: результат невідомий ({type(error).__name__}); резервний текст, можливий дубль")
-        return send_telegram(message, token, chat_id)
+        return send_telegram(message, token, chat_id, source=source)
     finally:
         print(f"Запит sendPhoto: {perf_counter()-started:.3f} с")
     if response.ok and isinstance(result, dict) and result.get("ok") is True:
         return
     print(f"Фото не підтверджено: HTTP {response.status_code}; резервний текст")
-    return send_telegram(message, token, chat_id)
+    return send_telegram(message, token, chat_id, source=source)
 
 
-def send_telegram(message, token, chat_id=CHANNEL):
+def send_telegram(message, token, chat_id=CHANNEL, *, source=None):
+    payload = {"chat_id": chat_id, "text": message}
+    if source is not None:
+        payload.update(
+            text=format_telegram_schedule(message, source),
+            parse_mode="HTML",
+            link_preview_options={"is_disabled": True}
+        )
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": message
-            },
+            json=payload,
             timeout=30
         )
 
@@ -1102,11 +1143,15 @@ def main():
                 )
 
                 schedule_sender = sender
-                if sender is not None and has_remaining_outages(date, slots, now):
-                    if name in ("Telegram", "Особистий Telegram"):
-                        chat_id = test_chat if test_mode else CHANNEL
-                        schedule_sender = lambda text: send_telegram_photo(text, token, chat_id, slots)
-                    elif name == "Тестовий Viber":
+                if sender is not None and name in ("Telegram", "Особистий Telegram"):
+                    chat_id = test_chat if test_mode else CHANNEL
+                    source = chosen["source"]
+                    if has_remaining_outages(date, slots, now):
+                        schedule_sender = lambda text: send_telegram_photo(text, token, chat_id, slots, source=source)
+                    else:
+                        schedule_sender = lambda text: send_telegram(text, token, chat_id, source=source)
+                elif sender is not None and has_remaining_outages(date, slots, now):
+                    if name == "Тестовий Viber":
                         schedule_sender = lambda text: send_viber_photo(text, test_viber_token, test_viber_id, slots, images_token, test=True)
                     elif name == "Viber":
                         schedule_sender = lambda text: send_viber_photo(text, viber_token, viber_id, slots, images_token)
