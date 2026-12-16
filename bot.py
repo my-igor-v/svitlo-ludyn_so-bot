@@ -698,20 +698,115 @@ def check_emergency(operator, state, sender, persist):
         persist()
 
 
-def select_schedule(official, cached, lapka, updated, healthy):
-    # Never replace a known official schedule with conflicting Lapka data.
-    if official is not None:
+def select_schedule(official, cached, lapka, updated, monitor):
+    # Джерело має підтвердити конкретну добу. Архів не є доказом актуальності.
+    status = monitor.get("status", "unknown")
+    if status == "verified" and official is not None:
         if cached is not None:
             old = datetime.fromisoformat(cached["updated"])
             new = datetime.fromisoformat(official["updated"])
             if new < old or (new == old and official["slots"] != cached["slots"]):
-                return cached, "Збережений офіційний: відхилено стару або суперечливу версію"
-        return official, "Офіційний" if healthy else "Офіційний архів; стан монітора не підтверджено"
-    if cached is not None:
-        return cached, "Збережений офіційний; Лапка не перезаписує"
+                return None, "Заблоковано: старіша або суперечлива офіційна версія"
+        return official, "Офіційний"
+    if status != "absent":
+        return None, "Заблоковано: актуальність графіка не підтверджена"
+    if cached is not None or monitor.get("previously_available", True):
+        return None, "Офіційний графік зник; архів і резерв не публікуємо"
     if lapka is not None:
         return {"slots": lapka, "updated": updated, "source": "lapka"}, "Резерв: Лапка, офіційного графіка ще немає"
     return None, "Немає графіка"
+
+
+def valid_lapka_updated(updated, now):
+    if not isinstance(updated, str):
+        return False
+    try:
+        value = datetime.fromisoformat(updated.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=KYIV)
+        return value <= now
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def send_monitor_watchdog(message):
+    # Якщо задані окремі секрети адміністратора, попередження йде приватно.
+    # Не використовуємо виробничий CHANNEL як запасну адресу.
+    token = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("MONITOR_ALERT_CHAT_ID", "").strip()
+    digits = chat_id.removeprefix("-")
+    if not token or not digits.isascii() or not digits.isdecimal():
+        return False
+    if int(chat_id) in (0, CHANNEL):
+        return False
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": message},
+            timeout=15, allow_redirects=False
+        )
+        return response.status_code == 200 and response.json().get("ok") is True
+    except Exception:
+        # Не виводити URL або токен зі службового винятку.
+        return False
+
+
+def monitor_watchdog(state, now, heartbeat_age, statuses, persist):
+    # Контролюємо саме зникнення/пошкодження стану монітора, а не окремі
+    # помилки джерела: про останні сповіщає сам cloud_monitor.py.
+    age_limit = 10 * 60
+    unavailable = (
+        heartbeat_age is None or heartbeat_age > age_limit
+        or any(s.get("status") in ("unknown", "stale") for s in statuses.values())
+    )
+    previous = state.get("_monitor_watchdog", {})
+    if not unavailable:
+        if previous.get("last_alert_at"):
+            message = "✅ Контроль монітора | Свіжий стан знову доступний."
+            print(message)
+            if not send_monitor_watchdog(message):
+                print("Відновлення: службовий Telegram недоступний або не налаштований")
+                # Залишаємо запис, щоб повторити повідомлення після відновлення Telegram.
+                if previous.get("reported_via") == "telegram":
+                    return False
+        if previous:
+            state.pop("_monitor_watchdog", None)
+            persist()
+        return False
+
+    def elapsed(value):
+        try:
+            if not isinstance(value, str):
+                return None
+            duration = (now - datetime.fromisoformat(value)).total_seconds()
+            return duration if duration >= 0 else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    if elapsed(previous.get("since")) is None:
+        duration = heartbeat_age if heartbeat_age is not None and heartbeat_age > age_limit else 0
+        previous = {"since": (now - timedelta(seconds=duration)).isoformat()}
+        state["_monitor_watchdog"] = previous
+        persist()
+
+    duration = elapsed(previous["since"])
+    last_alert = elapsed(previous.get("last_alert_at"))
+    if duration < age_limit or (last_alert is not None and last_alert < 60 * 60):
+        return False
+
+    message = (
+        "⚠️ Контроль монітора | Немає актуального стану "
+        f"протягом {int(duration // 60)} хв. "
+        "Непідтверджені графіки заблоковано."
+    )
+    print(message)
+    delivered = send_monitor_watchdog(message)
+    previous["last_alert_at"] = now.isoformat()
+    previous["reported_via"] = "telegram" if delivered else "github"
+    state["_monitor_watchdog"] = previous
+    persist()
+    # Якщо службовий Telegram недоступний, GitHub повідомить про цей запуск.
+    return not delivered
 
 
 def main():
@@ -767,50 +862,20 @@ def main():
         queue, operator, updated = {}, {}, "невідомо"
     now = datetime.now(KYIV)
     today = now.date()
+    # Один файл містить і свіжість, і перевірений графік: їх не можна змішати
+    # з різними комітами архіву. Помилка однієї дати не блокує іншу.
+    from official_source import get_official_monitor, MAX_AGE_SECONDS
+    monitor_status = {}
+    heartbeat_age = None
     try:
-        from official_source import get_official_schedules
-        official = get_official_schedules(now)
-    except (requests.RequestException, ValueError, RuntimeError) as error:
-        print("Офіційне джерело недоступне:", error)
+        official, monitor_status, heartbeat_age = get_official_monitor(now)
+    except (requests.RequestException, ValueError, RuntimeError, TypeError) as error:
+        print("Стан офіційного монітора невідомий:", type(error).__name__, str(error))
         official = {}
-        errors.append("Офіційне джерело недоступне")
-    # A failed status request is not evidence of a failed monitor.
-    healthy = None
-    try:
-        r = requests.get(
-            "https://api.github.com/repos/my-igor-v/volyn-energy-monitor/actions/workflows/monitor.yml/runs",
-            params={"status": "success", "branch": "main", "per_page": 1},
-            headers={"Accept": "application/vnd.github+json", "Cache-Control": "no-cache"},
-            timeout=10,
-            allow_redirects=False
-        )
-        print("GitHub API HTTP:", r.status_code)
-        for header in ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "Age"):
-            print(f"{header}: {r.headers.get(header, 'відсутній')}")
-        if r.status_code != 200:
-            raise RuntimeError(f"GitHub API HTTP {r.status_code}")
-        runs = r.json()["workflow_runs"]
-        if not isinstance(runs, list):
-            raise ValueError("Некоректний список запусків")
-        if not runs:
-            healthy = False
-            print("Монітор: успішних запусків не знайдено")
-        else:
-            last = datetime.fromisoformat(runs[0]["updated_at"].replace("Z", "+00:00"))
-            age = (datetime.now(KYIV) - last).total_seconds()
-            print("Монітор: останній успішний запуск:", last.astimezone(KYIV).isoformat())
-            print("Монітор: вік запуску, сек:", round(age))
-            if age < 0:
-                raise ValueError("Час запуску в майбутньому")
-            healthy = age <= 900
-    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, RuntimeError) as error:
-        print("ПОПЕРЕДЖЕННЯ: статус монітора невідомий:", type(error).__name__, str(error))
-    if healthy is False:
-        errors.append("Монітор: немає успішного запуску за останні 15 хв")
-    elif healthy is True:
-        print("Монітор: працездатність підтверджено")
-    else:
-        print("Монітор: перевірка статусу недоступна; захист графіків активний")
+    if heartbeat_age is not None:
+        print(f"Монітор: вік останньої перевірки {round(heartbeat_age)} сек")
+    if heartbeat_age is None or heartbeat_age > MAX_AGE_SECONDS:
+        print("ПОПЕРЕДЖЕННЯ: немає свіжого стану монітора; непідтверджені графіки заблоковано")
 
     if test_mode:
         if viber_test:
@@ -844,6 +909,10 @@ def main():
             if not dry_run:
                 save_state(state)
 
+        if mode == "normal" and not dry_run:
+            if monitor_watchdog(state, now, heartbeat_age, monitor_status, persist):
+                errors.append("Контроль монітора: немає свіжого стану; службовий Telegram недоступний")
+
         for name, history, sender in channels:
             print(f"\nАварійний режим: {name}")
             try:
@@ -864,10 +933,16 @@ def main():
         key = date.isoformat()
 
         lapka = convert_slots(queue.get(f"{day}Slots"))
-        if lapka is not None and queue.get(f"{day}OffMinutes") != sum(lapka)*30:
+        if lapka is not None and (
+            queue.get(f"{day}OffMinutes") != sum(lapka)*30
+            or not valid_lapka_updated(updated, now)
+        ):
             lapka = None
         cache = state.setdefault("_official", {})
-        chosen, reason = select_schedule(official.get(key), cache.get(key), lapka, updated, healthy)
+        chosen, reason = select_schedule(
+            official.get(key), cache.get(key), lapka, updated,
+            monitor_status.get(key, {})
+        )
         print("Вибір:", reason)
         if chosen is None:
             print("Графік відсутній; публікація пропущена")
@@ -876,7 +951,7 @@ def main():
             cache[key] = chosen
             persist()
         slots = chosen["slots"]
-        if mode == "normal" and healthy is True and reason == "Офіційний":
+        if mode == "normal" and reason == "Офіційний":
             reminder_schedules[key] = slots
         display_updated = chosen["updated"]
         if chosen["source"] == "official":
@@ -950,7 +1025,7 @@ def main():
         print("\n=== Нагадування ===")
         if operator.get("hasEmergency") is not False:
             print("Нагадування пропущено: аварійний режим або його статус невідомий")
-        elif healthy is not True or not reminder_schedules:
+        elif not reminder_schedules:
             print("Нагадування пропущено: офіційний графік не підтверджено")
         else:
             for name, history, sender in channels:
@@ -966,7 +1041,9 @@ def main():
     for error in errors:
         print("ПОМИЛКА:", error)
 
-    if (received == 0 and mode == "normal") or (test_mode and received != expected) or errors:
+    # Непідтверджений або відсутній графік — очікуваний стан джерела.
+    # Про тривалий збій повідомляє окремий монітор; не дублюємо його щодві хвилини.
+    if (mode != "normal" and received != expected) or errors:
         raise SystemExit(1)
 
 
