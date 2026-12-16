@@ -317,8 +317,8 @@ def create_message(date, slots, updated, changed, now=None, previous_slots=None)
     if intervals:
         total = f"{sum(slots) / 2:g}".replace(".", ",")
         lines.append(f"⏳ Без світла за добу: {total} год")
-    lines.append(f"🕒 Оновлено: {updated}")
-    return "\n".join(lines)
+    # Час оновлення потрібен для внутрішньої перевірки, але не для підпису.
+    return "\n".join(lines).rstrip()
 
 
 def create_schedule_image(slots, info=()):
@@ -380,6 +380,18 @@ def create_schedule_image(slots, info=()):
     return output.getvalue()
 
 
+def join_schedule_caption(lines):
+    # Після перенесення таймерів на зображення не залишаємо подвійних
+    # порожніх рядків між сьогоднішнім графіком та блоком на завтра.
+    result = []
+    for line in lines:
+        if not line.strip():
+            if not result or not result[-1].strip():
+                continue
+        result.append(line)
+    return "\n".join(result).strip()
+
+
 def send_telegram_photo(message, token, chat_id, slots):
     started = perf_counter()
     try:
@@ -393,7 +405,7 @@ def send_telegram_photo(message, token, chat_id, slots):
             else:
                 caption_lines.append(line)
         photo = create_schedule_image(slots, info)
-        caption = "\n".join(caption_lines)
+        caption = join_schedule_caption(caption_lines)
     except Exception as error:
         print(f"Генерація PNG: {type(error).__name__}; резервний текст")
         return send_telegram(message, token, chat_id)
@@ -488,7 +500,7 @@ def send_viber_photo(message, token, sender_id, slots, images_token, *, test=Fal
             output = BytesIO()
             canvas.save(output, format="JPEG", quality=95)
         photo = output.getvalue()
-        caption = "\n".join(caption_lines)
+        caption = join_schedule_caption(caption_lines)
         if len(photo) > 1000000 or len(caption) > 768:
             raise ValueError("Перевищено ліміт Viber")
         print(f"Viber JPEG: {perf_counter()-started:.3f} с; {len(photo)} байт")
