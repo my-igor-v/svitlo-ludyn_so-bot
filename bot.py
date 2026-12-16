@@ -414,14 +414,13 @@ def format_telegram_schedule(message, source):
                 has_tomorrow = True
                 after_tomorrow_heading = True
         lines.append(text)
-    official_link = f'<a href="{escape(OFFICIAL_SCHEDULE_URL, quote=True)}">Волиньобленерго</a>'
-    if source == "official":
-        lines.extend(("", f"Джерело: {official_link}"))
-    elif source == "lapka":
-        lines.extend(("", "Джерело: Лапка Світла"))
-        # Попередній перегляд на завтра додається лише з офіційного джерела.
-        if has_tomorrow:
-            lines.append(f"Джерело на завтра: {official_link}")
+    # official_link = f'<a href="{escape(OFFICIAL_SCHEDULE_URL, quote=True)}">Волиньобленерго</a>'
+    # if source == "official":
+    #     lines.extend(("", f"Джерело: {official_link}"))
+    # elif source == "lapka":
+    #     lines.extend(("", "Джерело: Лапка Світла"))
+    #     if has_tomorrow:
+    #         lines.append(f"Джерело на завтра: {official_link}")
     return "\n".join(lines)
 
 
