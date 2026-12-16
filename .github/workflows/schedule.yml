@@ -50,6 +50,8 @@ jobs:
           VIBER_TEST_CHANNEL_TOKEN: ${{ secrets.VIBER_TEST_CHANNEL_TOKEN }}
           VIBER_TEST_SENDER_ID: ${{ secrets.VIBER_TEST_SENDER_ID }}
           IMAGES_REPO_TOKEN: ${{ secrets.IMAGES_REPO_TOKEN }}
+          MONITOR_ALERT_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MONITOR_ALERT_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
         run: python bot.py --mode "$RUN_MODE"
       - name: Save publication history
