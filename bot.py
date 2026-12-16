@@ -15,6 +15,8 @@ STATE_FILE = Path("state.json")
 KYIV = ZoneInfo("Europe/Kyiv")
 REMINDER_MINUTES = 15
 RECENT_PUBLICATION_MINUTES = 30
+MORNING_REPOST_HOUR = 7
+MORNING_REPOST_END_HOUR = 8
 
 MONTHS = [
     "січня", "лютого", "березня",
@@ -586,6 +588,73 @@ def remember_schedule_publication(history, date_key, slots, now):
     prune_reminder_history(history, now)
 
 
+def publication_for_date(history, date_key):
+    publications = history.get("_schedule_publications", {})
+    if not isinstance(publications, dict):
+        return None
+    publication = publications.get(date_key)
+    return publication if isinstance(publication, dict) else None
+
+
+def publication_time(history, date_key):
+    publication = publication_for_date(history, date_key)
+    if publication is None:
+        return None
+    try:
+        sent = datetime.fromisoformat(publication["sent_at"])
+        if sent.tzinfo is None:
+            return None
+        return sent.astimezone(KYIV)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def morning_repost_due(history, date, now):
+    """One conditional publication per channel, on the first eligible 07:00–08:00 run."""
+    if date != now.date() or not MORNING_REPOST_HOUR <= now.hour < MORNING_REPOST_END_HOUR:
+        return False
+    yesterday = date - timedelta(days=1)
+    original = publication_time(history, date.isoformat())
+    later = publication_time(history, yesterday.isoformat())
+    # A full publication for today must actually have been sent yesterday,
+    # followed by another full schedule for yesterday. Reminders and emergency
+    # alerts never write to _schedule_publications.
+    return bool(
+        original is not None
+        and later is not None
+        and original.date() == yesterday
+        and later.date() == yesterday
+        and original < later <= now
+    )
+
+
+def append_tomorrow_preview(message, date, now, history, tomorrow):
+    """Show only tomorrow's currently verified, already published schedule."""
+    if date != now.date() or not isinstance(tomorrow, dict):
+        return message
+    next_date = now.date() + timedelta(days=1)
+    slots = tomorrow.get("slots")
+    if (
+        tomorrow.get("source") != "official"
+        or tomorrow.get("date") != next_date.isoformat()
+        or not valid_schedule_slots(slots)
+    ):
+        return message
+    publication = publication_for_date(history, next_date.isoformat())
+    sent_at = publication_time(history, next_date.isoformat())
+    # If tomorrow has changed in this same run, it will get its own full post.
+    # Do not append an archive or an unpublished version to today's notice.
+    if publication is None or sent_at is None or sent_at > now or publication.get("slots") != slots:
+        return message
+    intervals = outage_intervals(slots)
+    lines = [f"📅 Завтра, {next_date:%d.%m.%y}"]
+    if intervals:
+        lines.extend(f"🔴 {format_time(start)}–{format_time(end)}" for start, end in intervals)
+    else:
+        lines.append("🟢 Відключення не заплановані.")
+    return message + "\n\n" + "\n".join(lines)
+
+
 def recently_published(history, date_key, start, now):
     publication = history.get("_schedule_publications", {}).get(date_key)
     if not isinstance(publication, dict):
@@ -923,6 +992,14 @@ def main():
     received = 0
     reminder_schedules = {}
 
+    # Використовуємо той самий підтверджений знімок і той самий захист від
+    # старіших/суперечливих графіків, що й для повноцінних публікацій.
+    tomorrow_key = (today + timedelta(days=1)).isoformat()
+    tomorrow_preview, _ = select_schedule(
+        official.get(tomorrow_key), state.get("_official", {}).get(tomorrow_key),
+        None, updated, monitor_status.get(tomorrow_key, {})
+    )
+
     for day, offset in [("today", 0), ("tomorrow", 1)]:
         if mode not in ("normal", "both", day):
             continue
@@ -967,37 +1044,49 @@ def main():
                 if force:
                     print("Примусова публікація")
 
-                if not force and previous_slots == slots:
-                    print("Графік не змінився")
-                    continue
-
+                # Реальна зміна майбутніх інтервалів має пріоритет над
+                # ранковим повтором; повтор потрібен тільки коли нової
+                # повноцінної публікації інакше не було б.
+                same_slots = previous_slots == slots
+                only_past_changed = False
                 if (
                     not force
+                    and not same_slots
                     and date == today
-                    and isinstance(previous_slots, list)
-                    and len(previous_slots) == 48
+                    and valid_schedule_slots(previous_slots)
                 ):
                     current_slot = get_current_slot(date, now)
+                    only_past_changed = previous_slots[current_slot:] == slots[current_slot:]
 
-                    if previous_slots[current_slot:] == slots[current_slot:]:
-                        print(
-                            "Змінилися лише минулі відключення. "
-                            "Публікація не потрібна."
-                        )
+                morning_repost = (
+                    mode == "normal"
+                    and reason == "Офіційний"
+                    and (same_slots or only_past_changed)
+                    and morning_repost_due(history, date, now)
+                )
 
-                        if sender:
-                            history[key] = slots
-                            persist()
-
-                        continue
+                if morning_repost:
+                    print("Ранкова публікація: вчорашній графік перекрив графік на сьогодні")
+                elif not force and same_slots:
+                    print("Графік не змінився")
+                    continue
+                elif only_past_changed:
+                    print("Змінилися лише минулі відключення. Публікація не потрібна.")
+                    if sender:
+                        history[key] = slots
+                        persist()
+                    continue
 
                 message = create_message(
                     date,
                     slots,
                     display_updated,
-                    changed=key in history and previous_slots != slots,
+                    changed=not morning_repost and key in history and previous_slots != slots,
                     now=now,
                     previous_slots=previous_published_slots(history, key)
+                )
+                message = append_tomorrow_preview(
+                    message, date, now, history, tomorrow_preview
                 )
 
                 schedule_sender = sender
