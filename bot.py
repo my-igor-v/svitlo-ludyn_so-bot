@@ -495,7 +495,7 @@ def format_telegram_schedule(message, source):
         text = escape(line)
         if line.startswith(("📅 Графік на ", "📅 Оновлений графік на ", "📅 Завтра, ")):
             icon, title = line.split(" ", 1)
-            text = f"{escape(icon)} <b><i>{escape(title)}</i></b>"
+            text = f"{escape(icon)} <b>{escape(title)}</b>"
             if line.startswith("📅 Завтра, "):
                 has_tomorrow = True
                 after_tomorrow_heading = True
