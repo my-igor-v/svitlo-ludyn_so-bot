@@ -20,6 +20,8 @@ on:
           - test-viber-both
           - test-reminder
           - test-viber-reminder
+          - test-dual
+          - test-viber-dual
 permissions:
   contents: write
 concurrency:

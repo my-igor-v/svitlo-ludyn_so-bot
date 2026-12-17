@@ -1170,7 +1170,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder"), default="normal")
+    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-dual", "test-viber-dual"), default="normal")
     args = parser.parse_args()
     dry_run = args.dry_run
     print("Режим запуску:", args.mode)
@@ -1195,6 +1195,38 @@ def main():
             (lambda text: send_telegram(text, token, test_chat))
         )
         publish(message, None if dry_run else sender)
+        return
+
+    if test_mode and mode == "dual":
+        # Isolated fixed sample, clearly marked as TEST. Does not access the
+        # schedule APIs, production history, admin alerts or live channels.
+        sample_now = datetime(2026, 12, 16, 21, 44, tzinfo=KYIV)
+        sample_slots = [0] * 25 + [1] * 7 + [0] * 7 + [1] * 5 + [0] * 4
+        old_slots = [0] * 25 + [1] * 7 + [0] * 7 + [1] * 7 + [0] * 2
+        preview = {
+            "date": (sample_now.date() + timedelta(days=1)).isoformat(),
+            "slots": [0] * 28 + [1] * 5 + [0] * 15
+        }
+        message = create_message(
+            sample_now.date(), sample_slots, "21:41", changed=True,
+            now=sample_now, previous_slots=old_slots
+        )
+        message = "🧪 Тестове повідомлення\n\n" + append_verified_preview(message, preview)
+        sender = (
+            (lambda text: send_viber_photo(
+                text, test_viber_token, test_viber_id, sample_slots, images_token,
+                test=True, dual_preview=preview
+            )) if viber_test else
+            (lambda text: send_telegram_photo(
+                text, token, test_chat, sample_slots, source="official", dual_preview=preview
+            ))
+        )
+        delivery = []
+        publish(message, None if dry_run else sender, on_result=delivery.append)
+        if not dry_run:
+            if not delivery or delivery[0] is not True:
+                raise SystemExit("Тест: подвійне зображення не підтверджено; перевір резервний текст")
+            print("Тест: подвійне зображення підтверджено")
         return
 
     state = load_state()
