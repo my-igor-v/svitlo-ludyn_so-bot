@@ -416,6 +416,61 @@ def create_schedule_image(slots, info=()):
     return output.getvalue()
 
 
+
+def create_dual_schedule_image(slots, info, preview):
+    """One PNG, two dated 24-hour scales. Keep the existing hourly renderer."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw, ImageFont
+
+    tomorrow_slots = preview.get("slots")
+    if not valid_schedule_slots(slots) or not valid_schedule_slots(tomorrow_slots):
+        raise RuntimeError("Некоректні інтервали подвійного графіка")
+    tomorrow_date = datetime.fromisoformat(preview["date"]).date()
+    today_date = tomorrow_date - timedelta(days=1)
+
+    def total_row(day_slots):
+        value = f"{sum(day_slots) / 2:g}".replace(".", ",") + " год"
+        return ("total", "Без світла за добу: ", value)
+
+    today_info = list(info)
+    if not any(kind == "total" for kind, _, _ in today_info):
+        today_info.append(total_row(slots))
+    day_rows = (
+        (today_date, slots, today_info),
+        (tomorrow_date, tomorrow_slots, [total_row(tomorrow_slots)]),
+    )
+    cropped = []
+    for day, day_slots, day_info in day_rows:
+        with Image.open(BytesIO(create_schedule_image(day_slots, day_info))) as rendered:
+            # Remove the unused outer vertical space while keeping the
+            # precisely aligned 24-hour cells and all information rows.
+            bottom = 220 + (len(day_info) - 1) * 62 + 33
+            cropped.append((day, rendered.crop((0, 42, 1200, bottom))))
+
+    header_height = 64
+    top_margin, bottom_margin = 20, 26
+    section_gap = 30
+    height = top_margin + sum(header_height + part.height for _, part in cropped) + section_gap + bottom_margin
+    canvas = Image.new("RGB", (1200, height), "#172532")
+    draw = ImageDraw.Draw(canvas)
+    try:
+        date_font = ImageFont.truetype("DejaVuSans.ttf", 38)
+    except OSError:
+        date_font = ImageFont.truetype("arial.ttf", 38)
+    y = top_margin
+    for index, (day, part) in enumerate(cropped):
+        if index:
+            draw.line((100, y + section_gap // 2, 1094, y + section_gap // 2), fill="#405365", width=2)
+            y += section_gap
+        draw.text((100, y + 6), f"{day:%d.%m.%y}", font=date_font, fill="#e1e7ed", anchor="lt")
+        y += header_height
+        canvas.paste(part, (0, y))
+        y += part.height
+    output = BytesIO()
+    canvas.save(output, format="PNG")
+    return output.getvalue()
+
+
 def join_schedule_caption(lines):
     # Після перенесення таймерів на зображення не залишаємо подвійних
     # порожніх рядків між сьогоднішнім графіком та блоком на завтра.
@@ -457,7 +512,7 @@ def format_telegram_schedule(message, source):
     return "\n".join(lines)
 
 
-def send_telegram_photo(message, token, chat_id, slots, *, source=None):
+def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_preview=None):
     started = perf_counter()
     try:
         info = []
@@ -469,13 +524,17 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None):
                 info.append((kind, label + ": ", value))
             else:
                 caption_lines.append(line)
-        photo = create_schedule_image(slots, info)
+        photo = (
+            create_dual_schedule_image(slots, info, dual_preview)
+            if dual_preview is not None else create_schedule_image(slots, info)
+        )
         caption = join_schedule_caption(caption_lines)
         if source is not None:
             caption = format_telegram_schedule(caption, source)
     except Exception as error:
         print(f"Генерація PNG: {type(error).__name__}; резервний текст")
-        return send_telegram(message, token, chat_id, source=source)
+        send_telegram(message, token, chat_id, source=source)
+        return False
     print(f"Генерація PNG: {perf_counter()-started:.3f} с; {len(photo)} байт")
     started = perf_counter()
     data = {"chat_id": chat_id, "caption": caption, "show_caption_above_media": "true"}
@@ -491,13 +550,15 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None):
         result = response.json()
     except (requests.RequestException, ValueError) as error:
         print(f"Фото: результат невідомий ({type(error).__name__}); резервний текст, можливий дубль")
-        return send_telegram(message, token, chat_id, source=source)
+        send_telegram(message, token, chat_id, source=source)
+        return False
     finally:
         print(f"Запит sendPhoto: {perf_counter()-started:.3f} с")
     if response.ok and isinstance(result, dict) and result.get("ok") is True:
-        return
+        return True  # API confirmed the image, not the text fallback.
     print(f"Фото не підтверджено: HTTP {response.status_code}; резервний текст")
-    return send_telegram(message, token, chat_id, source=source)
+    send_telegram(message, token, chat_id, source=source)
+    return False
 
 
 def send_telegram(message, token, chat_id=CHANNEL, *, source=None):
@@ -546,10 +607,11 @@ def send_viber(message, token, sender_id):
         raise RuntimeError("Помилка запиту Viber") from None
 
 
-def send_viber_photo(message, token, sender_id, slots, images_token, *, test=False):
+def send_viber_photo(message, token, sender_id, slots, images_token, *, test=False, dual_preview=None):
     if not images_token:
         print("Viber: IMAGES_REPO_TOKEN відсутній; резервний текст")
-        return send_viber(message, token, sender_id)
+        send_viber(message, token, sender_id)
+        return False
 
     from io import BytesIO
     from uuid import uuid4
@@ -566,9 +628,15 @@ def send_viber_photo(message, token, sender_id, slots, images_token, *, test=Fal
                 info.append((kind, label + ": ", value))
             else:
                 caption_lines.append(line)
-        with Image.open(BytesIO(create_schedule_image(slots, info))) as original:
-            content = original.crop((100, 0, 1100, 400)).resize((1130, 452), Image.Resampling.LANCZOS)
-            canvas = Image.new("RGB", (1200, 550), "#172532")
+        image_bytes = (
+            create_dual_schedule_image(slots, info, dual_preview)
+            if dual_preview is not None else create_schedule_image(slots, info)
+        )
+        with Image.open(BytesIO(image_bytes)) as original:
+            content = original.crop((100, 0, 1100, original.height)).resize(
+                (1130, round(original.height * 1130 / 1000)), Image.Resampling.LANCZOS
+            )
+            canvas = Image.new("RGB", (1200, content.height + 98), "#172532")
             canvas.paste(content, (35, 49))
             output = BytesIO()
             canvas.save(output, format="JPEG", quality=95)
@@ -604,7 +672,8 @@ def send_viber_photo(message, token, sender_id, slots, images_token, *, test=Fal
         print(f"GitHub raw: {perf_counter()-started:.3f} с")
     except Exception as error:
         print(f"Viber підготовка фото: {type(error).__name__}; резервний текст")
-        return send_viber(message, token, sender_id)
+        send_viber(message, token, sender_id)
+        return False
     started = perf_counter()
     try:
         response = requests.post("https://chatapi.viber.com/pa/post",
@@ -613,21 +682,24 @@ def send_viber_photo(message, token, sender_id, slots, images_token, *, test=Fal
             timeout=30, allow_redirects=False)
         result = response.json()
         if response.ok and isinstance(result, dict) and result.get("status") == 0:
-            return
+            return True  # API confirmed the image, not the text fallback.
         print(f"Viber фото не підтверджено: HTTP {response.status_code}; резервний текст, можливий дубль")
     except (requests.RequestException, ValueError) as error:
         print(f"Viber фото: {type(error).__name__}; резервний текст, можливий дубль")
     finally:
         print(f"Viber picture: {perf_counter()-started:.3f} с")
-    return send_viber(message, token, sender_id)
+    send_viber(message, token, sender_id)
+    return False
 
 
-def publish(message, sender):
+def publish(message, sender, *, on_result=None):
     print(message)
     if sender is None:
         print("Тестовий режим. Повідомлення не надіслано.")
         return False
-    sender(message)
+    result = sender(message)
+    if on_result is not None:
+        on_result(result)
     print("Повідомлення надіслано")
     return True
 
@@ -664,12 +736,15 @@ def prune_reminder_history(history, now):
                 del entries[key]
 
 
-def remember_schedule_publication(history, date_key, slots, now):
+def remember_schedule_publication(history, date_key, slots, now, *, dual_preview=None):
     # Called only after a production channel has acknowledged the full schedule.
-    history.setdefault("_schedule_publications", {})[date_key] = {
-        "sent_at": now.isoformat(),
-        "slots": list(slots)
-    }
+    publication = {"sent_at": now.isoformat(), "slots": list(slots)}
+    if dual_preview is not None:
+        # Only supplied after successful API acknowledgement of the dual image.
+        publication["dual_preview"] = {
+            "date": dual_preview["date"], "slots": list(dual_preview["slots"])
+        }
+    history.setdefault("_schedule_publications", {})[date_key] = publication
     prune_reminder_history(history, now)
 
 
@@ -694,7 +769,7 @@ def publication_time(history, date_key):
         return None
 
 
-def morning_repost_due(history, date, now):
+def morning_repost_due(history, date, now, slots=None):
     """One conditional publication per channel, on the first eligible 07:00–08:00 run."""
     if date != now.date() or not MORNING_REPOST_HOUR <= now.hour < MORNING_REPOST_END_HOUR:
         return False
@@ -704,19 +779,36 @@ def morning_repost_due(history, date, now):
     # A full publication for today must actually have been sent yesterday,
     # followed by another full schedule for yesterday. Reminders and emergency
     # alerts never write to _schedule_publications.
-    return bool(
+    if not (
         original is not None
         and later is not None
         and original.date() == yesterday
         and later.date() == yesterday
         and original < later <= now
-    )
+    ):
+        return False
+    # Yesterday's last full post may already include today's verified
+    # full visual scale. Suppress the recap only when that specific photo
+    # was acknowledged, not merely a text preview or a failed photo upload.
+    publication = publication_for_date(history, yesterday.isoformat()) or {}
+    preview = publication.get("dual_preview")
+    original_publication = publication_for_date(history, date.isoformat()) or {}
+    if (
+        isinstance(preview, dict)
+        and preview.get("date") == date.isoformat()
+        and valid_schedule_slots(preview.get("slots"))
+        and preview["slots"] == original_publication.get("slots")
+        and (slots is None or preview["slots"] == slots)
+    ):
+        print("Ранковий повтор не потрібен: учора вже підтверджено подвійний графік")
+        return False
+    return True
 
 
-def append_tomorrow_preview(message, date, now, history, tomorrow):
-    """Show only tomorrow's currently verified, already published schedule."""
+def published_tomorrow_preview(date, now, history, tomorrow):
+    """Return tomorrow's currently verified, already published schedule."""
     if date != now.date() or not isinstance(tomorrow, dict):
-        return message
+        return None
     next_date = now.date() + timedelta(days=1)
     slots = tomorrow.get("slots")
     if (
@@ -724,14 +816,29 @@ def append_tomorrow_preview(message, date, now, history, tomorrow):
         or tomorrow.get("date") != next_date.isoformat()
         or not valid_schedule_slots(slots)
     ):
-        return message
+        return None
     publication = publication_for_date(history, next_date.isoformat())
     sent_at = publication_time(history, next_date.isoformat())
     # If tomorrow has changed in this same run, it will get its own full post.
     # Do not append an archive or an unpublished version to today's notice.
-    if publication is None or sent_at is None or sent_at > now or publication.get("slots") != slots:
+    if (
+        publication is None or sent_at is None or sent_at > now
+        or sent_at.date() != date or publication.get("slots") != slots
+    ):
+        return None
+    return {"date": next_date.isoformat(), "slots": list(slots)}
+
+
+def append_tomorrow_preview(message, date, now, history, tomorrow):
+    preview = published_tomorrow_preview(date, now, history, tomorrow)
+    if preview is None:
         return message
-    intervals = outage_intervals(slots)
+    return append_verified_preview(message, preview)
+
+
+def append_verified_preview(message, preview):
+    next_date = datetime.fromisoformat(preview["date"]).date()
+    intervals = outage_intervals(preview["slots"])
     lines = [f"📅 Завтра, {next_date:%d.%m.%y}"]
     if intervals:
         lines.extend(f"🔴 {format_time(start)}–{format_time(end)}" for start, end in intervals)
@@ -1251,7 +1358,7 @@ def main():
                     mode == "normal"
                     and reason == "Офіційний"
                     and (same_slots or only_past_changed)
-                    and morning_repost_due(history, date, now)
+                    and morning_repost_due(history, date, now, slots)
                 )
 
                 if morning_repost:
@@ -1266,36 +1373,65 @@ def main():
                         persist()
                     continue
 
+                changed = not morning_repost and key in history and previous_slots != slots
                 message = create_message(
                     date,
                     slots,
                     display_updated,
-                    changed=not morning_repost and key in history and previous_slots != slots,
+                    changed=changed,
                     now=now,
                     previous_slots=previous_published_slots(history, key)
                 )
-                message = append_tomorrow_preview(
-                    message, date, now, history, tomorrow_preview
-                )
+                preview = published_tomorrow_preview(date, now, history, tomorrow_preview)
+                if preview is not None:
+                    message = append_verified_preview(message, preview)
 
+                # A dual image is warranted only by a real update to today's
+                # already published schedule AFTER tomorrow was published.
+                # No double image for the first schedule, a morning repeat,
+                # a forced repost with identical slots, or tomorrow's own update.
+                remaining = has_remaining_outages(date, slots, now)
+                dual_preview = (
+                    preview if changed and valid_schedule_slots(previous_slots)
+                    and preview is not None and (remaining or any(preview["slots"]))
+                    else None
+                )
+                if dual_preview is not None:
+                    print("Подвійний графік: сьогодні та завтра")
+                want_image = remaining or dual_preview is not None
                 schedule_sender = sender
                 if sender is not None and name in ("Telegram", "Особистий Telegram"):
                     chat_id = test_chat if test_mode else CHANNEL
                     source = chosen["source"]
-                    if has_remaining_outages(date, slots, now):
-                        schedule_sender = lambda text: send_telegram_photo(text, token, chat_id, slots, source=source)
+                    if want_image:
+                        schedule_sender = lambda text: send_telegram_photo(
+                            text, token, chat_id, slots, source=source, dual_preview=dual_preview
+                        )
                     else:
                         schedule_sender = lambda text: send_telegram(text, token, chat_id, source=source)
-                elif sender is not None and has_remaining_outages(date, slots, now):
+                elif sender is not None and want_image:
                     if name == "Тестовий Viber":
-                        schedule_sender = lambda text: send_viber_photo(text, test_viber_token, test_viber_id, slots, images_token, test=True)
+                        schedule_sender = lambda text: send_viber_photo(
+                            text, test_viber_token, test_viber_id, slots, images_token,
+                            test=True, dual_preview=dual_preview
+                        )
                     elif name == "Viber":
-                        schedule_sender = lambda text: send_viber_photo(text, viber_token, viber_id, slots, images_token)
-                if publish(message, schedule_sender):
+                        schedule_sender = lambda text: send_viber_photo(
+                            text, viber_token, viber_id, slots, images_token, dual_preview=dual_preview
+                        )
+                delivery = []
+                if publish(message, schedule_sender, on_result=delivery.append):
                     history[key] = slots
                     if not test_mode:
+                        # A successful text fallback does not count as a dual image.
+                        confirmed_dual = dual_preview if delivery and delivery[0] is True else None
+                        if dual_preview is not None:
+                            if confirmed_dual is not None:
+                                print("Подвійне зображення підтверджено")
+                            else:
+                                print("Подвійне зображення не підтверджено; ранковий повтор за потреби")
                         remember_schedule_publication(
-                            history, key, slots, datetime.now(KYIV)
+                            history, key, slots, datetime.now(KYIV), dual_preview=confirmed_dual
                         )
                     persist()
 
